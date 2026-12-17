@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""小说工具箱 —— 本地 Web 界面（Tailwind + shadcn 风格前端）
+"""橘子小说清理器 —— 本地 Web 界面（Tailwind + shadcn 风格前端）
 
 启动后在 127.0.0.1 上开一个只对本机开放的临时端口，用默认浏览器打开页面。
 所有文件操作都在本机 Python 侧完成，页面只负责显示和发指令：不联网、不上传、无账号。
@@ -340,7 +340,7 @@ def ui_main_loop():
     import tkinter as tk
     root = tk.Tk()
     root.withdraw()
-    root.title("小说工具箱")
+    root.title("橘子小说清理器")
     while not STOP.is_set():
         try:
             kind, box = UI_Q.get(timeout=0.15)
@@ -569,7 +569,7 @@ def main():
     threading.Thread(target=watchdog, daemon=True).start()
 
     url = f"http://127.0.0.1:{port}/"
-    print(f"[小说工具箱] {url}")
+    print(f"[橘子小说清理器] {url}")
     if os.environ.get("NOVEL_NO_BROWSER") != "1":
         threading.Thread(target=lambda: (time.sleep(0.6), webbrowser.open(url)), daemon=True).start()
 

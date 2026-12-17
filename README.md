@@ -1,10 +1,8 @@
-# 小说工具箱 Novel Toolbox
+# 橘子小说清理器
 
 一个**完全在本地运行**的 TXT 小说整理工具：清广告乱码、找出完全相同的重复文件、对比同一本书的多个版本并自动留下最新最全的那一版。
 
 不联网、不上传、不需要登录或手机号，没有文件大小和次数限制，免费开源。
-
-![对比小说版本](docs/screenshots/compare-versions.png)
 
 ---
 
@@ -22,8 +20,6 @@
 - 额外广告关键词可以自己填，逗号或顿号分隔
 - **清理前可预览前 3 个文件的清理前后对比**；结果另存到 `原文件夹\清理结果`，**原始文件永不覆盖**
 
-![清理广告](docs/screenshots/clean-ads.png)
-
 ### ② 找出重复文件
 
 内容完全一样的文件自动成组，每组保留一个、其余标记为移除。
@@ -31,8 +27,6 @@
 - 先按文件大小分桶再算哈希，几十万文件也不会把内存吃满
 - 勾选「忽略广告 / 空行差异后再比对」，能抓出**同一本书但水印不同**的重复
 - 0 字节空文件不会混进结果
-
-![找出重复文件](docs/screenshots/find-duplicates.png)
 
 ### ③ 对比小说版本
 
@@ -48,7 +42,7 @@
 
 ## 下载与使用
 
-**普通用户**：去 [Releases](../../releases/latest) 下载 `novel-toolbox-v4.0.exe`（点开即下载，不用注册），双击即可。程序会启动一个只对本机开放的小服务，并自动用默认浏览器打开界面（地址形如 `http://127.0.0.1:5xxxx/`）。关掉页面后程序会自动退出。
+**普通用户**：去 [Releases](../../releases/latest) 下载 `juzi-novel-cleaner-v4.1.exe`（点开即下载，不用注册），双击即可。程序会启动一个只对本机开放的小服务，并自动用默认浏览器打开界面（地址形如 `http://127.0.0.1:5xxxx/`）。关掉页面后程序会自动退出。
 
 界面看着像网页，实际所有文件操作都在本机 Python 侧完成，**没有一行网络请求发往外部**。
 
@@ -85,7 +79,7 @@ cd ..
 python gen_assets.py
 
 # 3) 打包单文件 exe
-python -m PyInstaller --noconfirm --onefile --windowed --name "小说清理工具" novel_web.py
+python -m PyInstaller --noconfirm --onefile --windowed --name "橘子小说清理器" novel_web.py
 ```
 
 `build.ps1` 里就是这三步。
@@ -118,7 +112,6 @@ web/                前端页面源码（Tailwind + 原生 JS，Lucide 图标）
 web_assets.py       由 gen_assets.py 生成，把 web/ 内嵌进 Python
 gen_assets.py       资源内嵌脚本
 build.ps1           一键构建 exe
-docs/screenshots/   README 截图（演示数据为虚构书名）
 示例/               清理前后的示例文本
 使用说明.txt         面向普通用户的中文说明
 ```

@@ -1,4 +1,4 @@
-# 一键构建「小说清理工具.exe」
+# 一键构建「橘子小说清理器.exe」
 # 用法：在 PowerShell 里执行  .\build.ps1
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -14,10 +14,10 @@ Write-Host "[2/3] 内嵌前端资源 …"
 python gen_assets.py
 
 Write-Host "[3/3] 打包单文件 exe …"
-python -m PyInstaller --noconfirm --onefile --windowed --name "小说清理工具" `
+python -m PyInstaller --noconfirm --onefile --windowed --name "橘子小说清理器" `
   --distpath "$here\dist" --workpath "$env:TEMP\nl_build" --specpath "$env:TEMP\nl_build" `
   "$here\novel_web.py"
-Copy-Item "$here\dist\小说清理工具.exe" "$here\小说清理工具.exe" -Force
+Copy-Item "$here\dist\橘子小说清理器.exe" "$here\橘子小说清理器.exe" -Force
 Remove-Item "$here\dist" -Recurse -Force
 
-Write-Host "完成：$here\小说清理工具.exe"
+Write-Host "完成：$here\橘子小说清理器.exe"
