@@ -1,0 +1,15 @@
+# 运行时产物，不入库
+扫描缓存.json
+配置.json
+保存配置.json
+__pycache__/
+*.pyc
+*.spec
+build/
+dist/
+web/node_modules/
+*.log
+
+# 本地截图（含真实书库内容）与本地产物不入库
+界面预览/
+小说清理工具.exe

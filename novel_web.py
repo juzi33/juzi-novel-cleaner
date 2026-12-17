@@ -1,0 +1,586 @@
+# -*- coding: utf-8 -*-
+"""小说工具箱 —— 本地 Web 界面（Tailwind + shadcn 风格前端）
+
+启动后在 127.0.0.1 上开一个只对本机开放的临时端口，用默认浏览器打开页面。
+所有文件操作都在本机 Python 侧完成，页面只负责显示和发指令：不联网、不上传、无账号。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+import time
+import traceback
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+import novel_cleaner as core
+
+try:  # 打包后使用内嵌资源
+    import web_assets
+except Exception:  # 开发时读磁盘
+    web_assets = None
+
+ASSETS_DIR = os.path.join(core.app_dir(), "web")
+CACHE_FILE = os.path.join(core.app_dir(), "扫描缓存.json")
+CONFIG_FILE = os.path.join(core.app_dir(), "配置.json")
+
+TASKS: dict[str, "Task"] = {}
+TASKS_LOCK = threading.Lock()
+UI_Q: "queue.Queue" = queue.Queue()
+LAST_SEEN = {"t": time.time(), "seen": False}
+STOP = threading.Event()
+LAST: dict[str, dict | None] = {"ver": None, "dup": None}
+
+
+def human_size(n: float) -> str:
+    return core.human_size(n)
+
+
+def now_text(ts: float) -> str:
+    return core.human_time(ts)
+
+
+# ------------------------------------------------------------------ 任务
+class Task:
+    def __init__(self, mode: str, total: int = 0, unit: str = "bytes", label: str = "已分析"):
+        self.id = uuid.uuid4().hex[:12]
+        self.mode = mode
+        self.state = "running"
+        self.done = 0
+        self.total = total
+        self.unit = unit
+        self.label = label
+        self.logs: list[str] = []
+        self.cancel = threading.Event()
+        self.groups = None
+        self.text = None
+        self.error = None
+        self.dir = ""
+        self.t0 = time.time()
+
+    def add_log(self, line: str):
+        self.logs.append(line)
+        if len(self.logs) > 40:
+            del self.logs[:-40]
+
+    def as_json(self) -> dict:
+        el = max(time.time() - self.t0, 0.2)
+        eta = None
+        if self.total and self.done and self.state == "running":
+            rate = self.done / el
+            if rate > 0:
+                eta = int((self.total - self.done) / rate)
+        return {
+            "state": self.state,
+            "done": self.done,
+            "total": self.total,
+            "unit": self.unit,
+            "label": self.label,
+            "eta": eta,
+            "logs": self.logs[-12:],
+            "groups": self.groups,
+            "text": self.text,
+            "error": self.error,
+        }
+
+
+def new_task(mode: str, **kw) -> Task:
+    t = Task(mode, **kw)
+    with TASKS_LOCK:
+        TASKS[t.id] = t
+    return t
+
+
+# ------------------------------------------------------------------ 缓存 / 配置
+_cache_lock = threading.Lock()
+
+
+def load_cache() -> dict:
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_cache(cache: dict):
+    try:
+        with _cache_lock:
+            tmp = CACHE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cache, f, ensure_ascii=False)
+            os.replace(tmp, CACHE_FILE)
+    except Exception:
+        pass
+
+
+def load_opt() -> "core.Options":
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return core.Options.from_dict(json.load(f))
+    except Exception:
+        return core.Options()
+
+
+def opt_to_json(opt: "core.Options") -> dict:
+    d = opt.to_dict()
+    d["extra_words"] = [w for w in opt.ad_words if w not in core.DEFAULT_AD_WORDS]
+    return d
+
+
+def save_opt(opt: "core.Options"):
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(opt.to_dict(), f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ 扫描 / 清理
+def ser_rows_ver(groups) -> list:
+    out = []
+    for g in groups:
+        rows = []
+        for r in g["rows"]:
+            rows.append({
+                "path": r["path"],
+                "name": os.path.basename(r["path"]),
+                "size": r.get("size", 0),
+                "chars": r["chars"],
+                "chapters": r["chapters"],
+                "last_num": r["last_num"],
+                "mtime": now_text(r.get("mtime", 0)),
+                "keep": bool(r["keep"]),
+                "auto_keep": bool(r["keep"]),
+                "reason": r.get("reason", ""),
+            })
+        author = g.get("author") or ""
+        label = f"《{g['name']}》" + (f"  作者：{author}" if author else "") + f"  共 {len(rows)} 个版本"
+        out.append({"label": label, "rows": rows})
+    return out
+
+
+def ser_rows_dup(groups) -> list:
+    out = []
+    for i, g in enumerate(groups):
+        rows = []
+        for r in g["rows"]:
+            rows.append({
+                "path": r["path"],
+                "name": os.path.basename(r["path"]),
+                "size": r.get("size", 0),
+                "mtime": now_text(r.get("mtime", 0)),
+                "keep": bool(r["keep"]),
+                "auto_keep": bool(r["keep"]),
+                "reason": "",
+            })
+        sizes = [r["size"] for r in rows] or [0]
+        if len(set(sizes)) == 1:
+            head = f"组 {i + 1}    {len(rows)} 个完全相同 · 每个 {human_size(sizes[0])}"
+        else:
+            head = f"组 {i + 1}    {len(rows)} 个正文相同 · {human_size(min(sizes))}~{human_size(max(sizes))}"
+        out.append({"label": head, "rows": rows})
+    return out
+
+
+def run_ver_scan(task: Task, files: list, opt, cache: dict):
+    try:
+        plan = core.build_plan(files)
+        task.total = plan[2]
+        task.add_log(f"分好组：{plan[1]} 组有多版本，共 {len(plan[0])} 个文件（{human_size(plan[2])}）")
+
+        def prog(done, total, path):
+            task.done = done
+            task.total = total
+            if int(time.time() * 2) % 4 == 0:
+                task.add_log(f"已分析 {human_size(done)} / {human_size(total)}：{os.path.basename(path)}")
+
+        def cancel():
+            return task.cancel.is_set() or STOP.is_set()
+
+        groups = core.scan_versions(files, on_progress=prog, should_cancel=cancel,
+                                    opt=opt, cache=cache, plan=plan)
+        save_cache(cache)
+        task.groups = ser_rows_ver(groups)
+        task.done = task.total
+        task.state = "done"
+        task.add_log(f"完成：{len(groups)} 组")
+        LAST["ver"] = {"dir": task.dir, "groups": task.groups,
+                       "at": time.time(), "logs": task.logs[-3:]}
+    except core.Cancelled:
+        task.state = "cancelled"
+        task.add_log("已取消，没有改动任何文件。")
+    except Exception:
+        task.state = "error"
+        task.error = traceback.format_exc(limit=3)
+
+
+def run_dup_scan(task: Task, files: list, opt, ignore_ads: bool):
+    try:
+        task.label = "已比对"
+        task.total = len(files)
+
+        def prog(done, total, path):
+            task.done = done
+            task.total = total
+            if int(time.time() * 2) % 4 == 0:
+                task.add_log(f"已比对 {done}/{total}：{os.path.basename(path)}")
+
+        def cancel():
+            return task.cancel.is_set() or STOP.is_set()
+
+        raw = core.scan_duplicates(files, ignore_ads=ignore_ads, opt=opt,
+                                   on_progress=prog, should_cancel=cancel)
+        groups = []
+        for g in raw:
+            rows = [{"path": p, "keep": i == 0,
+                     "size": os.path.getsize(p), "mtime": os.path.getmtime(p)}
+                    for i, p in enumerate(g)]
+            groups.append({"rows": rows})
+        task.groups = ser_rows_dup(groups)
+        task.state = "done"
+        task.add_log(f"完成：{len(groups)} 组重复")
+        LAST["dup"] = {"dir": task.dir, "groups": task.groups,
+                       "at": time.time(), "logs": task.logs[-3:]}
+    except core.Cancelled:
+        task.state = "cancelled"
+        task.add_log("已取消。")
+    except Exception:
+        task.state = "error"
+        task.error = traceback.format_exc(limit=3)
+
+
+def run_clean(task: Task, files: list, rules: dict, out_dir: str):
+    try:
+        opt = core.Options.from_dict(dict(rules))
+        opt.ad_words = list(core.DEFAULT_AD_WORDS) + [w for w in rules.get("extra_words", []) if w]
+        opt.keep_original_encoding = bool(rules.get("keep_original_encoding", True))
+        task.unit = "files"
+        task.total = len(files)
+        task.label = "已清理"
+        lines, saved = [], 0
+        for i, f in enumerate(files, 1):
+            if task.cancel.is_set() or STOP.is_set():
+                raise core.Cancelled()
+            try:
+                text, enc = core.read_text(f)
+                cleaned, _stats = core.clean_text(text, opt)
+                dest_dir = out_dir or os.path.join(os.path.dirname(f), "清理结果")
+                os.makedirs(dest_dir, exist_ok=True)
+                name = os.path.splitext(os.path.basename(f))[0] + ".txt"
+                dest = os.path.join(dest_dir, name)
+                k = 1
+                while os.path.exists(dest):
+                    dest = os.path.join(dest_dir, f"{os.path.splitext(os.path.basename(f))[0]}({k}).txt")
+                    k += 1
+                with open(dest, "w", encoding=enc if opt.keep_original_encoding else "utf-8",
+                          errors="replace") as fh:
+                    fh.write(cleaned)
+                saved += 1
+                lines.append(f"✓ {os.path.basename(f)}  {len(text):,} → {len(cleaned):,} 字  ({enc})")
+            except core.Cancelled:
+                raise
+            except Exception as e:
+                lines.append(f"✗ {os.path.basename(f)}：{e}")
+            task.done = i
+            if i % 3 == 0:
+                task.add_log(f"已处理 {i}/{len(files)}：{os.path.basename(f)}")
+        task.text = "\n".join(lines[:400]) + ("\n…（更多结果已省略）" if len(lines) > 400 else "")
+        task.done = task.total
+        task.state = "done"
+        task.add_log(f"完成：写入 {saved} 个文件")
+    except core.Cancelled:
+        task.state = "cancelled"
+        task.text = "已取消，没有写入任何文件。"
+    except Exception:
+        task.state = "error"
+        task.error = traceback.format_exc(limit=3)
+
+
+def preview_clean(files: list, rules: dict, limit: int = 2600) -> str:
+    opt = core.Options.from_dict(dict(rules))
+    opt.ad_words = list(core.DEFAULT_AD_WORDS) + [w for w in rules.get("extra_words", []) if w]
+    chunks = []
+    for f in files[:3]:
+        try:
+            text, enc = core.read_text(f)
+        except Exception as e:
+            chunks.append(f"[读取失败] {os.path.basename(f)}：{e}")
+            continue
+        cleaned, stats = core.clean_text(text, opt)
+        head = os.path.basename(f)
+        chunks.append(
+            f"── {head}  ({enc})  {len(text):,} 字 → {stats.get('chars_out', len(cleaned)):,} 字\n"
+            f"【清理前】\n{text[:limit]}\n\n【清理后】\n{cleaned[:limit]}\n"
+        )
+    return "\n".join(chunks) if chunks else "没有可预览的文件。"
+
+
+# ------------------------------------------------------------------ 原生对话框（主线程）
+def _ask_folder() -> str:
+    from tkinter import filedialog
+    return filedialog.askdirectory(title="选择文件夹") or ""
+
+
+def _ask_files() -> list:
+    from tkinter import filedialog
+    return list(filedialog.askopenfilenames(
+        title="选择要清理的文件",
+        filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")]))
+
+
+def ui_main_loop():
+    """主线程：隐藏的 Tk root + 对话框请求队列。"""
+    import tkinter as tk
+    root = tk.Tk()
+    root.withdraw()
+    root.title("小说工具箱")
+    while not STOP.is_set():
+        try:
+            kind, box = UI_Q.get(timeout=0.15)
+        except queue.Empty:
+            try:
+                root.update()
+            except Exception:
+                pass
+            continue
+        try:
+            if kind == "folder":
+                p = _ask_folder()
+                box["paths"] = [p] if p else []
+            else:
+                box["paths"] = [p for p in _ask_files() if p]
+        except Exception:
+            box["paths"] = []
+            box["error"] = traceback.format_exc(limit=2)
+        box["done"].set()
+    try:
+        root.destroy()
+    except Exception:
+        pass
+
+
+def ask_native(kind: str, timeout: float = 300.0) -> list:
+    box = {"paths": [], "done": threading.Event()}
+    UI_Q.put((kind, box))
+    box["done"].wait(timeout)
+    return box.get("paths") or []
+
+
+# ------------------------------------------------------------------ HTTP
+class Handler(BaseHTTPRequestHandler):
+    server_version = "NovelToolbox/4.0"
+
+    def log_message(self, *a):  # 安静
+        pass
+
+    # ---- 静态资源
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/api/progress":
+            return self._progress()
+        if path == "/api/state":
+            data = opt_to_json(load_opt())
+            data["last"] = LAST
+            return self._json(data)
+        if path in ("/", "/index.html"):
+            return self._asset("index.html", "text/html; charset=utf-8")
+        if path == "/app.js":
+            return self._asset("app.js", "application/javascript; charset=utf-8")
+        if path == "/styles.css":
+            return self._asset("styles.css", "text/css; charset=utf-8")
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+        self.send_error(404)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+        except Exception:
+            body = {}
+        try:
+            if path == "/api/pick":
+                return self._pick(body)
+            if path == "/api/scan":
+                return self._scan(body)
+            if path == "/api/cancel":
+                return self._cancel(body)
+            if path == "/api/exec":
+                return self._exec(body)
+            if path == "/api/clean/preview":
+                return self._json({"text": preview_clean(body.get("paths") or [],
+                                                         body.get("rules") or {})})
+            if path == "/api/clean/run":
+                return self._clean_run(body)
+            if path == "/api/save-rules":
+                opt = load_opt()
+                for k, v in (body.get("rules") or {}).items():
+                    if hasattr(opt, k) and isinstance(v, bool):
+                        setattr(opt, k, v)
+                extra = [w for w in (body.get("rules") or {}).get("extra_words", []) if w]
+                opt.ad_words = list(core.DEFAULT_AD_WORDS) + extra
+                save_opt(opt)
+                return self._json({"ok": True})
+            if path == "/api/ping":
+                LAST_SEEN["t"] = time.time()
+                LAST_SEEN["seen"] = True
+                return self._json({"ok": True})
+            if path == "/api/quit":
+                threading.Thread(target=shutdown, daemon=True).start()
+                return self._json({"ok": True})
+        except Exception:
+            return self._json({"error": traceback.format_exc(limit=4)}, 500)
+        self.send_error(404)
+
+    # ---- 具体处理
+    def _asset(self, name, ctype):
+        data = None
+        if web_assets is not None and name in getattr(web_assets, "ASSETS", {}):
+            data = web_assets.ASSETS[name].encode("utf-8")
+        else:
+            p = os.path.join(ASSETS_DIR, name)
+            if os.path.exists(p):
+                with open(p, "rb") as f:
+                    data = f.read()
+        if data is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _pick(self, body):
+        kind = body.get("kind") or "folder"
+        paths = ask_native("folder" if kind == "folder" else "files")
+        return self._json({"paths": paths})
+
+    def _scan(self, body):
+        mode = body.get("mode") or "ver"
+        d = body.get("dir") or ""
+        if not d or not os.path.isdir(d):
+            return self._json({"error": "文件夹不存在"}, 400)
+        files = core.collect_files([d])
+        if not files:
+            return self._json({"error": "这个文件夹里没有 txt 文件"}, 400)
+        opt = load_opt()
+        if mode == "ver":
+            plan = core.build_plan(files)
+            n, b = len(plan[0]), plan[2]
+            if not body.get("confirm") and (b > 3 * 1024 ** 3 or n > 8000):
+                return self._json({"need_confirm": True, "files": n, "bytes": b})
+            task = new_task("ver")
+            task.dir = d
+            cache = load_cache()
+            threading.Thread(target=run_ver_scan, args=(task, files, opt, cache), daemon=True).start()
+        else:
+            total = sum(os.path.getsize(f) for f in files)
+            if not body.get("confirm") and total > 20 * 1024 ** 3:
+                return self._json({"need_confirm": True, "files": len(files), "bytes": total})
+            task = new_task("dup")
+            task.dir = d
+            threading.Thread(target=run_dup_scan,
+                             args=(task, files, opt, bool(body.get("ignore_ads"))),
+                             daemon=True).start()
+        return self._json({"task": task.id})
+
+    def _cancel(self, body):
+        t = TASKS.get(body.get("task") or "")
+        if t:
+            t.cancel.set()
+        return self._json({"ok": True})
+
+    def _progress(self):
+        qs = parse_qs(urlparse(self.path).query)
+        tid = (qs.get("task") or [""])[0]
+        t = TASKS.get(tid)
+        if not t:
+            return self._json({"state": "error", "error": "任务不存在"}, 404)
+        return self._json(t.as_json())
+
+    def _exec(self, body):
+        paths = body.get("paths") or []
+        way = body.get("way") or "backup"
+        root = body.get("root") or ""
+        try:
+            ok, fails, dest = core.execute_removals(paths, way, root)
+            return self._json({"ok": ok, "fails": fails, "dest": dest})
+        except Exception:
+            return self._json({"error": traceback.format_exc(limit=4)}, 500)
+
+    def _clean_run(self, body):
+        rules = body.get("rules") or {}
+        opt = load_opt()
+        for k, v in rules.items():
+            if hasattr(opt, k) and isinstance(v, bool):
+                setattr(opt, k, v)
+        save_opt(opt)
+        task = new_task("clean", total=len(body.get("paths") or []), unit="files", label="已清理")
+        threading.Thread(target=run_clean,
+                         args=(task, body.get("paths") or [], rules, body.get("out_dir") or ""),
+                         daemon=True).start()
+        return self._json({"task": task.id})
+
+
+# ------------------------------------------------------------------ 生命周期
+def watchdog():
+    while not STOP.is_set():
+        time.sleep(5)
+        if LAST_SEEN["seen"] and time.time() - LAST_SEEN["t"] > 45:
+            shutdown()
+            return
+
+
+def shutdown():
+    STOP.set()
+    time.sleep(0.3)
+    os._exit(0)
+
+
+def main():
+    try:
+        want_port = int(os.environ.get("NOVEL_PORT") or 0)
+    except ValueError:
+        want_port = 0
+    server = ThreadingHTTPServer(("127.0.0.1", want_port), Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    url = f"http://127.0.0.1:{port}/"
+    print(f"[小说工具箱] {url}")
+    if os.environ.get("NOVEL_NO_BROWSER") != "1":
+        threading.Thread(target=lambda: (time.sleep(0.6), webbrowser.open(url)), daemon=True).start()
+
+    try:
+        ui_main_loop()
+    except Exception:
+        traceback.print_exc()
+        # 没有 Tk 也能用，只是选文件夹时会失败
+        while not STOP.is_set():
+            time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    main()

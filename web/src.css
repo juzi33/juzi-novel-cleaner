@@ -1,0 +1,78 @@
+/* ============ 设计令牌（Tailwind 配置的镜像，供 @layer components 使用） ============ */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    font-family: Inter, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 14px;
+  }
+  ::selection { background: #DBEAFE; }
+  /* 细滚动条，避免默认灰块破坏观感 */
+  * { scrollbar-width: thin; scrollbar-color: #CBD5E1 transparent; }
+  *::-webkit-scrollbar { width: 8px; height: 8px; }
+  *::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 999px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex h-9 items-center gap-2 rounded-lg px-4 text-sm font-medium outline-none transition-colors;
+  }
+  .btn-primary {
+    @apply bg-primary text-white hover:bg-primary-hover;
+  }
+  .btn-secondary {
+    @apply border border-line bg-card text-ink hover:bg-slate-50;
+  }
+  .btn-ghost {
+    @apply text-muted hover:bg-slate-100 hover:text-ink;
+  }
+  .btn:disabled {
+    @apply cursor-not-allowed opacity-45 hover:bg-transparent;
+  }
+
+  /* 自制 checkbox：方框 + 勾，避免浏览器默认样式不统一 */
+  .box {
+    @apply flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border border-line bg-card;
+  }
+  .peer:checked ~ .box {
+    @apply border-primary bg-primary;
+  }
+  .peer:checked ~ .box::after {
+    content: "";
+    width: 4px; height: 8px;
+    border: solid #fff;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg) translate(-1px, -1px);
+  }
+  .peer:focus-visible ~ .box {
+    @apply ring-2 ring-primary/20;
+  }
+
+  .tab-btn.tab-active {
+    @apply border-primary text-primary;
+  }
+
+  /* 表格 */
+  .tbl { @apply w-full border-collapse text-sm; }
+  .tbl thead th {
+    @apply sticky top-0 z-10 border-b border-line bg-slate-50 px-3 py-2.5 text-left text-xs font-medium text-muted;
+  }
+  .tbl tbody td { @apply border-b border-line/70 px-3 py-2.5 align-middle; }
+  .tbl tbody tr:hover td { @apply bg-slate-50; }
+  .num { @apply text-right tabular-nums; }
+  .row-group td { @apply bg-white font-medium; }
+  .row-child td:first-child { @apply pl-9; }
+  .row-child.keep td { @apply bg-white; }
+  .row-child.drop td { @apply bg-white text-muted; }
+  .tag { @apply inline-flex items-center rounded-md px-2 py-0.5 text-xs; }
+  .tag-keep { @apply bg-primary-soft text-primary; }
+  .tag-drop { @apply bg-slate-100 text-muted; }
+  .thead-wrap { @apply max-h-[460px] overflow-auto rounded-lg border border-line; }
+}
