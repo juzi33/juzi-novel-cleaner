@@ -132,5 +132,6 @@ build.ps1           一键构建 exe
 ## 免责声明
 
 本工具只做文本格式与文件整理，不提供、不分发任何小说内容。请仅对自己拥有合法访问权的文件使用。
-如果喜欢可以打赏作者
-<img width="1180" height="1121" alt="IMG_20261217_174952" src="https://github.com/user-attachments/assets/7618a5d3-a44b-4756-baae-22315e3c8bd0" />
+如果这个小工具帮你省了点时间，可以请作者喝杯咖啡（纯自愿，不影响任何功能）：
+
+<p align="center"><img src="assets/dashang.png" width="220" alt="打赏作者"></p>
