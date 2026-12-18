@@ -77,6 +77,8 @@ SYMBOL_LINE_RE = re.compile(
 CHAPTER_RE = re.compile(
     r"^\s*第\s*([0-9０-９零一二三四五六七八九十百千万两]{1,9})\s*([章节回卷集部篇])\s*[、.．:：\-—]?\s*(.*)$"
 )
+# 番外 / 外传 / 尾声 这类附加内容：不算章数，但能说明这本书更全
+EXTRA_RE = re.compile(r"^(?:番外|外传|番外篇|尾声|后记|附记|完本感言|作者的话|全文完|终章\s*[、.．:：]?\s*番外)")
 GARBLE_RE = re.compile(r"[\ufffd\u0000-\u0008\u000b\u000c\u000e-\u001f]")
 CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])[ \t\u3000]+(?=[\u4e00-\u9fff])")
 PAGINATION_RE = re.compile(
@@ -496,11 +498,16 @@ def num_to_int(s: str) -> int:
 
 
 def novel_metrics(text: str, rx=None):
-    """轻量统计：一遍扫描同时算正文字数、章数、最后一章号，不做全文清理。"""
+    """轻量统计：一遍扫描同时算正文字数、章数、最大章号、番外篇数，不做全文清理。
+
+    注意 last_num 取的是全文出现过的**最大**章号，不是最后一行解析到的章号。
+    番外经常从「第1章 番外」重新编号，取最后一个会把一本更全的书判成只有 1 章。
+    """
     chars = 0
     chapters = 0
     last_num = 0
     last_title = ""
+    extra = 0
     for raw in text.split("\n"):
         s = raw.strip(" \t\u3000\u00a0")
         if not s:
@@ -513,16 +520,22 @@ def novel_metrics(text: str, rx=None):
         m = CHAPTER_RE.match(s) if s[0] == "第" else None
         if m:
             chapters += 1
-            last_num = num_to_int(m.group(1))
-            last_title = s[:40]
+            n = num_to_int(m.group(1))
+            if 0 < n <= 5000 and n > last_num:  # 5000 以上基本是广告里混进来的假章号
+                last_num = n
+                last_title = s[:40]
             continue
+        if len(s) <= 40 and EXTRA_RE.match(s):
+            extra += 1
         chars += len(s) - s.count(" ")
-    return {"chars": chars, "chapters": chapters, "last_num": last_num, "last_title": last_title}
+    return {"chars": chars, "chapters": chapters, "last_num": last_num,
+            "last_title": last_title, "extra": extra}
 
 
 VERSION_NOISE = re.compile(
     r"(全本|完结|精校|校对|无错版|错字修正|最新|完整版|典藏|珍藏|修正版|txt|TXT|下载|合集|"
-    r"最新章节|全文阅读|免费阅读|完本|未删节|无删减|合集版|上下册|上部|下部|完结版)"
+    r"最新章节|全文阅读|免费阅读|完本|未删节|无删减|合集版|上下册|上部|下部|完结版|"
+    r"新版|旧版|老版|更新版|修订版|修订|精修版|加强版|加长版|最终版)"
 )
 NAME_NOISE = re.compile(r"(副本|复制|复件|备份|copy|COPY|\(1\)|（1）| - )")
 
@@ -570,6 +583,37 @@ def book_key(path: str):
     return (norm_book_name(path), extract_author(path))
 
 
+def group_versions(files):
+    """把文件按“同一本书”分组，供版本对比使用。
+
+    先按书名聚，再看作者：
+    - 作者都能识别且互相不同 → 按作者拆成多组（同名不同作者，绝不并组）
+    - 只有一边能识别出作者 → 仍然并组（文件名缺作者是最常见的情况，否则永远比不了）
+    - 一个都识别不出 → 并组
+    """
+    by_name = {}
+    for f in files:
+        by_name.setdefault(norm_book_name(f), []).append(f)
+    groups = []
+    for _, fl in by_name.items():
+        if len(fl) < 2:
+            continue
+        authors, unknown = {}, []
+        for f in fl:
+            a = extract_author(f)
+            if a:
+                authors.setdefault(a, []).append(f)
+            else:
+                unknown.append(f)
+        if len(authors) >= 2:
+            groups.extend(authors.values())
+            if unknown:
+                groups.append(unknown)  # 认不出作者，也不硬塞给别人
+        else:
+            groups.append(fl)
+    return groups
+
+
 def name_penalty(path: str) -> int:
     n = os.path.basename(path)
     return 1 if (re.search(r"[\(（\[【]", n) or NAME_NOISE.search(n)) else 0
@@ -577,10 +621,7 @@ def name_penalty(path: str) -> int:
 
 def build_plan(files):
     """分组 + 只查文件大小（不读内容），返回 ([(path,size)...], 多版本组数, 总字节)。"""
-    buckets = {}
-    for f in files:
-        buckets.setdefault(book_key(f), []).append(f)
-    todo = [fl for fl in buckets.values() if len(fl) > 1]
+    todo = group_versions(files)
     rows, total = [], 0
     for fl in todo:
         for f in fl:
@@ -619,7 +660,7 @@ def scan_versions(files, on_progress=None, should_cancel=None, opt=None,
     if on_plan:
         on_plan(n_groups, len(plan), total)
 
-    by_key, done, hit = {}, 0, 0
+    stats, done, hit = {}, 0, 0
     for f, sz in plan:
         if should_cancel and should_cancel():
             raise Cancelled()
@@ -641,38 +682,47 @@ def scan_versions(files, on_progress=None, should_cancel=None, opt=None,
                 continue
             metric = novel_metrics(text, rx)
             cache[f] = {"size": st.st_size, "mtime": st.st_mtime, "m": metric}
-        by_key.setdefault(book_key(f), []).append(
-            {"path": f, "size": st.st_size, "mtime": st.st_mtime, **metric})
+        stats[f] = {"path": f, "size": st.st_size, "mtime": st.st_mtime, **metric}
         done += sz
         if on_progress:
             on_progress(min(done, total), max(total, 1), f)
 
     groups = []
-    for fl in by_key.values():
-        rows = fl
+    for fl in group_versions([f for f, _ in plan if f in stats]):
+        rows = [stats[f] for f in fl]
         if len(rows) < 2:
             continue
 
-        best = max(rows, key=lambda r: (r["last_num"], r["chapters"], r["chars"],
-                                        -name_penalty(r["path"]), r["mtime"]))
+        # 先比"到第几章"（取全文最大章号），再比章数、番外、字数
+        best = max(rows, key=lambda r: (r["last_num"], r["chapters"], r.get("extra", 0),
+                                        r["chars"], -name_penalty(r["path"]), r["mtime"]))
         for r in rows:
             r["keep"] = r is best
+            ex = r.get("extra", 0)
             if r is best:
                 if r["last_num"] > 0:
-                    r["reason"] = f"最全：第{r['last_num']}章 · {r['chapters']}章 · {r['chars']}字"
+                    r["reason"] = f"最全：到第{r['last_num']}章 · {r['chapters']}章 · {r['chars']}字"
                 else:
                     r["reason"] = f"最全：{r['chars']}字（没识别到章节标题）"
+                if ex:
+                    r["reason"] += f" · 番外{ex}篇"
             elif r["last_num"] < best["last_num"]:
                 r["reason"] = f"旧版：少 {best['last_num'] - r['last_num']} 章"
+                if ex:
+                    r["reason"] += f"，有番外{ex}篇"
             elif r["chapters"] < best["chapters"]:
-                r["reason"] = f"章节少 {best['chapters'] - r['chapters']} 章"
+                r["reason"] = f"旧版：少 {best['chapters'] - r['chapters']} 章"
+            elif ex < best.get("extra", 0):
+                r["reason"] = "旧版：没有番外" if not ex else f"旧版：番外少 {best['extra'] - ex} 篇"
             elif r["chars"] < best["chars"]:
-                r["reason"] = f"字数少 {best['chars'] - r['chars']} 字"
+                r["reason"] = f"旧版：少 {best['chars'] - r['chars']} 字"
             else:
                 r["reason"] = "内容相同，时间较早"
+            if not extract_author(r["path"]) and len({extract_author(x["path"]) for x in rows} - {""}):
+                r["reason"] += " · 缺作者"
         rows.sort(key=lambda r: (not r["keep"], -r["last_num"], -r["chars"]))
-        groups.append({"name": norm_book_name(rows[0]["path"]),
-                       "author": extract_author(rows[0]["path"]), "rows": rows})
+        author = next((extract_author(x["path"]) for x in rows if extract_author(x["path"])), "")
+        groups.append({"name": norm_book_name(rows[0]["path"]), "author": author, "rows": rows})
 
     groups.sort(key=lambda g: g["rows"][0]["path"])
     return groups

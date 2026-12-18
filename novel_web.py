@@ -104,7 +104,11 @@ def load_cache() -> dict:
     try:
         with open(CACHE_FILE, "r", encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        if not isinstance(d, dict):
+            return {}
+        # v4.4 起指标里多了 extra（番外篇数），旧条目缺这一项就丢掉重算
+        return {k: v for k, v in d.items()
+                if isinstance(v, dict) and isinstance(v.get("m"), dict) and "extra" in v["m"]}
     except Exception:
         return {}
 

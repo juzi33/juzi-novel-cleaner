@@ -60,7 +60,7 @@
   }
 
   /* 表格 */
-  .tbl { @apply w-full border-collapse text-sm; }
+  .tbl { @apply w-full table-fixed border-collapse text-sm; }
   .tbl thead th {
     @apply sticky top-0 z-10 border-b border-line bg-slate-50 px-3 py-2.5 text-left text-xs font-medium text-muted;
   }

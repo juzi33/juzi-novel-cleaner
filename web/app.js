@@ -239,10 +239,13 @@ function sizeText(n) {
   return i === 0 ? `${Math.round(n)} B` : `${n.toFixed(1)} ${u[i]}`;
 }
 
-function renderGroupTable(kind) {
+function renderGroupTable(kind, keepView) {
   const st = state[kind];
   const host = $(`#${kind}-table`);
   const isVer = kind === "ver";
+  // 表格是内部滚动的，重建 innerHTML 会把滚动位置清零，所以先记下来
+  const oldWrap = host.querySelector(".thead-wrap");
+  const oldScroll = oldWrap ? oldWrap.scrollTop : 0;
   if (!st.groups.length) {
     host.innerHTML = `<div class="flex flex-col items-center justify-center gap-2 rounded-lg border border-line bg-bg py-14 text-sm text-muted">
         ${icon("folder-search", "h-6 w-6")}<span>还没扫描。点左上角「选择文件夹并扫描」。</span></div>`;
@@ -250,9 +253,9 @@ function renderGroupTable(kind) {
     return;
   }
   const head = isVer
-    ? `<th class="w-[37%]">文件 / 分组</th><th class="num w-[10%]">字数</th><th class="num w-[6%]">章数</th>
-       <th class="num w-[10%]">最后一章</th><th class="w-[17%]">修改时间</th><th class="w-[20%]">结论</th>`
-    : `<th class="w-[50%]">文件 / 分组</th><th class="num w-[12%]">大小</th><th class="w-[22%]">修改时间</th><th class="w-[16%]">处理</th>`;
+    ? `<th class="w-[32%]">文件 / 分组</th><th class="num w-[9%]">字数</th><th class="num w-[8%]">章数</th>
+       <th class="num w-[11%]">最后一章</th><th class="w-[16%]">修改时间</th><th class="w-[24%]">结论</th>`
+    : `<th class="w-[48%]">文件 / 分组</th><th class="num w-[12%]">大小</th><th class="w-[22%]">修改时间</th><th class="w-[18%]">处理</th>`;
 
   const rows = st.groups.map((g, gi) => {
     const open = st.expanded.has(gi);
@@ -268,7 +271,7 @@ function renderGroupTable(kind) {
       <td>
         <div class="flex items-center gap-2">
           <span class="text-muted transition-transform ${open ? "rotate-90" : ""}">${icon("chevron", "h-3.5 w-3.5")}</span>
-          <span class="truncate">${escapeHtml(g.label)}</span>
+          <span class="min-w-0 truncate">${escapeHtml(g.label)}</span>
         </div>
       </td>
       ${stats}
@@ -284,7 +287,7 @@ function renderGroupTable(kind) {
             <span class="box ${r.keep ? "border-primary bg-primary" : ""}">
               ${r.keep ? `<span class="text-white">${icon("check", "h-3 w-3")}</span>` : ""}
             </span>
-            <span class="truncate ${r.keep ? "" : "text-muted"}" title="${escapeHtml(r.path)}">${escapeHtml(r.name)}</span>
+            <span class="min-w-0 truncate ${r.keep ? "" : "text-muted"}" title="${escapeHtml(r.path)}">${escapeHtml(r.name)}</span>
           </div>
         </td>
         ${
@@ -308,6 +311,20 @@ function renderGroupTable(kind) {
 
   host.innerHTML = `<div class="thead-wrap"><table class="tbl"><thead><tr>${head}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
 
+  // 恢复原来的滚动位置；如果是点某一组，就把它滚到框中间，而不是跳回第一本
+  const wrap = host.querySelector(".thead-wrap");
+  if (wrap) {
+    wrap.scrollTop = oldScroll;
+    if (keepView && keepView.gi != null) {
+      const tr = wrap.querySelector(`tr[data-group="${keepView.gi}"]`);
+      if (tr) {
+        const wr = wrap.getBoundingClientRect();
+        const tr2 = tr.getBoundingClientRect();
+        wrap.scrollTop = Math.max(0, wrap.scrollTop + (tr2.top - wr.top) - (wrap.clientHeight - tr2.height) / 2);
+      }
+    }
+  }
+
   const total = st.groups.reduce((a, g) => a + g.rows.length, 0);
   const removed = st.groups.reduce((a, g) => a + g.rows.filter((r) => !r.keep).length, 0);
   const waste = st.groups.reduce((a, g) => a + g.rows.filter((r) => !r.keep).reduce((b, r) => b + (r.size || 0), 0), 0);
@@ -328,11 +345,11 @@ function bindTableEvents(kind) {
       const ri = Number(tr.dataset.row);
       g.rows.forEach((r, i) => (r.keep = i === ri)); // 点哪个版本就留哪个
       st.focus = { gi, ri };
-      renderGroupTable(kind);
+      renderGroupTable(kind, { gi });
     } else {
       if (st.expanded.has(gi)) st.expanded.delete(gi);
       else st.expanded.add(gi);
-      renderGroupTable(kind);
+      renderGroupTable(kind, { gi });
     }
   });
 }
@@ -559,7 +576,7 @@ async function boot() {
     if (!f) return toast("先在表里点一下要保留的那一行");
     const g = state.dup.groups[f.gi];
     g.rows.forEach((r, i) => (r.keep = i === f.ri));
-    renderGroupTable("dup");
+    renderGroupTable("dup", { gi: f.gi });
   };
   $('[data-act="dup-exec"]').onclick = () => execGroup("dup");
 
@@ -575,7 +592,7 @@ async function boot() {
     if (!f) return toast("先在表里点一下要保留的那一行");
     const g = state.ver.groups[f.gi];
     g.rows.forEach((r, i) => (r.keep = i === f.ri));
-    renderGroupTable("ver");
+    renderGroupTable("ver", { gi: f.gi });
   };
   $('[data-act="ver-exec"]').onclick = () => execGroup("ver");
   $('[data-act="ver-scan-path"]').onclick = () => scanTypedPath("ver");
