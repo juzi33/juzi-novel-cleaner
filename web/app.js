@@ -253,8 +253,8 @@ function renderGroupTable(kind, keepView) {
     return;
   }
   const head = isVer
-    ? `<th class="w-[32%]">文件 / 分组</th><th class="num w-[9%]">字数</th><th class="num w-[8%]">章数</th>
-       <th class="num w-[11%]">最后一章</th><th class="w-[16%]">修改时间</th><th class="w-[24%]">结论</th>`
+    ? `<th class="w-[28%]">文件 / 分组</th><th class="num w-[8%]">字数</th><th class="num w-[7%]">章数</th>
+       <th class="num w-[10%]">最后一章</th><th class="w-[15%]">修改时间</th><th class="w-[32%]">结论</th>`
     : `<th class="w-[48%]">文件 / 分组</th><th class="num w-[12%]">大小</th><th class="w-[22%]">修改时间</th><th class="w-[18%]">处理</th>`;
 
   const rows = st.groups.map((g, gi) => {
@@ -275,13 +275,22 @@ function renderGroupTable(kind, keepView) {
         </div>
       </td>
       ${stats}
-      <td><span class="tag tag-drop">${g.rows.filter((r) => !r.keep).length} 个移除</span></td>
+      <td><div class="flex flex-wrap items-center gap-1">
+        ${(() => {
+          const nWait = g.rows.filter((r) => r.pending && !r.keep).length;
+          const nDrop = g.rows.filter((r) => !r.keep && !r.pending).length;
+          return (
+            (nDrop ? `<span class="tag tag-drop">${nDrop} 个移除</span>` : "") +
+            (nWait ? `<span class="tag tag-wait">${nWait} 个待确认</span>` : "")
+          );
+        })()}
+      </div></td>
     </tr>`;
 
     const childRows = open
       ? g.rows
           .map(
-            (r, ri) => `<tr class="row-child ${r.keep ? "keep" : "drop"} cursor-pointer" data-group="${gi}" data-row="${ri}">
+            (r, ri) => `<tr class="row-child ${r.keep ? "keep" : r.pending ? "wait" : "drop"} cursor-pointer" data-group="${gi}" data-row="${ri}">
         <td>
           <div class="flex items-center gap-2">
             <span class="box ${r.keep ? "border-primary bg-primary" : ""}">
@@ -299,7 +308,9 @@ function renderGroupTable(kind, keepView) {
         <td>${
           r.keep
             ? `<span class="tag tag-keep">保留</span>`
-            : `<span class="block truncate text-xs text-muted" title="${escapeHtml("移除 · " + (r.reason || "旧版"))}">移除 · ${escapeHtml(r.reason || "旧版")}</span>`
+            : r.pending
+            ? `<span class="block text-xs leading-snug line-clamp-2 text-ink" title="${escapeHtml(r.reason || "")}">${escapeHtml(r.reason || "待确认")}</span>`
+            : `<span class="block text-xs leading-snug line-clamp-2 text-muted" title="${escapeHtml("移除 · " + (r.reason || "旧版"))}">移除 · ${escapeHtml(r.reason || "旧版")}</span>`
         }</td>
       </tr>`
           )
@@ -326,10 +337,14 @@ function renderGroupTable(kind, keepView) {
   }
 
   const total = st.groups.reduce((a, g) => a + g.rows.length, 0);
-  const removed = st.groups.reduce((a, g) => a + g.rows.filter((r) => !r.keep).length, 0);
-  const waste = st.groups.reduce((a, g) => a + g.rows.filter((r) => !r.keep).reduce((b, r) => b + (r.size || 0), 0), 0);
+  const kept = st.groups.reduce((a, g) => a + g.rows.filter((r) => r.keep).length, 0);
+  const wait = st.groups.reduce((a, g) => a + g.rows.filter((r) => r.pending && !r.keep).length, 0);
+  const removed = st.groups.reduce((a, g) => a + g.rows.filter((r) => !r.keep && !r.pending).length, 0);
+  const waste = st.groups.reduce((a, g) => a + g.rows.filter((r) => !r.keep && !r.pending).reduce((b, r) => b + (r.size || 0), 0), 0);
   $(`#${kind}-summary`).textContent =
-    st.busy ? "正在扫描…" : `${st.groups.length} 组 · ${total} 个文件    保留 ${total - removed}    移除 ${removed}    可省 ${sizeText(waste)}`;
+    st.busy
+      ? "正在扫描…"
+      : `${st.groups.length} 组 · ${total} 个文件    保留 ${kept}${wait ? `    待确认 ${wait}（不会删）` : ""}    可移除 ${removed}    可省 ${sizeText(waste)}`;
 }
 
 function bindTableEvents(kind) {
@@ -343,7 +358,11 @@ function bindTableEvents(kind) {
     if (!g) return;
     if (tr.classList.contains("row-child")) {
       const ri = Number(tr.dataset.row);
-      g.rows.forEach((r, i) => (r.keep = i === ri)); // 点哪个版本就留哪个
+      // 点哪个版本就留哪个：这一组由你自己定了，待确认标记一并清掉
+      g.rows.forEach((r, i) => {
+        r.keep = i === ri;
+        r.pending = false;
+      });
       st.focus = { gi, ri };
       renderGroupTable(kind, { gi });
     } else {
@@ -480,10 +499,10 @@ async function pollTask(kind) {
 
 async function execGroup(kind) {
   const st = state[kind];
-  const victims = st.groups.flatMap((g) => g.rows.filter((r) => !r.keep).map((r) => r.path));
-  if (!victims.length) return toast("没有需要处理的文件");
+  const victims = st.groups.flatMap((g) => g.rows.filter((r) => !r.keep && !r.pending).map((r) => r.path));
+  if (!victims.length) return toast("没有需要处理的文件"+ (st.groups.some((g) => g.rows.some((r) => r.pending)) ? "（标「待确认」的不会动，要删就点那一行改成移除）" : ""));
   const way = $(`#${kind}-way`).value;
-  const size = st.groups.flatMap((g) => g.rows).filter((r) => !r.keep).reduce((a, r) => a + (r.size || 0), 0);
+  const size = st.groups.flatMap((g) => g.rows).filter((r) => !r.keep && !r.pending).reduce((a, r) => a + (r.size || 0), 0);
   const list = victims.slice(0, 10).map((p) => "  " + p.split("\\").pop()).join("\n");
   const ok = await confirmDialog({
     title: "确认处理这些文件？",
@@ -584,7 +603,12 @@ async function boot() {
   $('[data-act="ver-scan"]').onclick = () => startGroupScan("ver");
   $('[data-act="ver-cancel"]').onclick = () => api("/api/cancel", { task: state.ver.task });
   $('[data-act="ver-restore"]').onclick = () => {
-    state.ver.groups.forEach((g) => g.rows.forEach((r) => (r.keep = r.auto_keep)));
+    state.ver.groups.forEach((g) =>
+      g.rows.forEach((r) => {
+        r.keep = r.auto_keep;
+        r.pending = r.auto_pending;
+      })
+    );
     renderGroupTable("ver");
   };
   $('[data-act="ver-keep"]').onclick = () => {

@@ -106,9 +106,11 @@ def load_cache() -> dict:
             d = json.load(f)
         if not isinstance(d, dict):
             return {}
-        # v4.4 起指标里多了 extra（番外篇数），旧条目缺这一项就丢掉重算
+        # v4.4 起指标里多了 extra（番外篇数）、v4.5 起多了 dup_ratio（重复行占比），
+        # 旧条目缺这些项就丢掉重算，免得拿旧算法算出来的数继续判断
         return {k: v for k, v in d.items()
-                if isinstance(v, dict) and isinstance(v.get("m"), dict) and "extra" in v["m"]}
+                if isinstance(v, dict) and isinstance(v.get("m"), dict)
+                and "extra" in v["m"] and "dup_ratio" in v["m"]}
     except Exception:
         return {}
 
@@ -162,11 +164,13 @@ def ser_rows_ver(groups) -> list:
                 "mtime": now_text(r.get("mtime", 0)),
                 "keep": bool(r["keep"]),
                 "auto_keep": bool(r["keep"]),
+                "pending": bool(r.get("pending")),
+                "auto_pending": bool(r.get("pending")),
                 "reason": r.get("reason", ""),
             })
         author = g.get("author") or ""
         label = f"《{g['name']}》" + (f"  作者：{author}" if author else "") + f"  共 {len(rows)} 个版本"
-        out.append({"label": label, "rows": rows})
+        out.append({"label": label, "rows": rows, "low": bool(g.get("low"))})
     return out
 
 

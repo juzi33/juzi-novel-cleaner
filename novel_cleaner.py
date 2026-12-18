@@ -79,6 +79,16 @@ CHAPTER_RE = re.compile(
 )
 # 番外 / 外传 / 尾声 这类附加内容：不算章数，但能说明这本书更全
 EXTRA_RE = re.compile(r"^(?:番外|外传|番外篇|尾声|后记|附记|完本感言|作者的话|全文完|终章\s*[、.．:：]?\s*番外)")
+# 模板水印：出现在正文里只剥掉这几个字，不当正文计字
+TEMPLATE_RE = re.compile(
+    r"(本书由|本书来自|本文件来自|本站域名|更多精彩|更多小说|请记住|最新章节|手机阅读|免费阅读|"
+    r"全文阅读|txt下载|TXT下载|无弹窗|uu看书|UU看书|笔趣阁|顶点小说|新笔趣阁|首发|转载|"
+    r"正在手打中|章节内容慢|天才一秒|一秒记住|最新网址|备用网址|小说网|文学网|阅读网)"
+)
+# 净字数容差：相对 3%，同时封顶，短文件用更小的绝对阈值
+TOL_REL = 0.03
+TOL_ABS = 3000        # 长文：3% 与 3000 取小
+TOL_ABS_SMALL = 60    # 短文（净字数 < 2000）：绝对差最多 60 字才算“差不多”
 GARBLE_RE = re.compile(r"[\ufffd\u0000-\u0008\u000b\u000c\u000e-\u001f]")
 CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fff])[ \t\u3000]+(?=[\u4e00-\u9fff])")
 PAGINATION_RE = re.compile(
@@ -208,6 +218,72 @@ def is_junk(s: str, rx) -> bool:
     if n <= 40 and SYMBOL_LINE_RE.match(s):
         return True
     return False
+
+
+def tolerance(net_max: int) -> int:
+    """净字数差在这个范围内就算“差不多”，交给超集/结构证据判断。"""
+    rel = max(1, int(round(net_max * TOL_REL)))
+    cap = TOL_ABS if net_max >= 2000 else TOL_ABS_SMALL
+    return min(rel, cap)
+
+
+def count_alnum(s: str) -> int:
+    """Unicode 里的字母/数字/汉字个数——用来判断两行是不是“同一句内容”。"""
+    return sum(1 for ch in s if ch.isalnum())
+
+
+def count_chars(s: str) -> int:
+    """净字数口径：去掉空白后的字符数（含标点）。
+
+    不用“只数字母汉字”，因为对话、诗歌这类标点密集的内容会被算少一大截，
+    两本书的标点密度不同就会误判谁更全。
+    """
+    return sum(1 for ch in s if not ch.isspace())
+
+
+def line_net(s: str, rx):
+    """单行的净字数：行内广告只剥掉片段，剩下的正文照常计字。
+
+    返回 (净字数, 是否噪声行)。
+    """
+    t = URL_RE.sub("", s)
+    t = EMAIL_RE.sub("", t)
+    if rx is not None:
+        t = rx.sub("", t)
+    t = TEMPLATE_RE.sub("", t)
+    if SYMBOL_LINE_RE.match(s) or (t and count_alnum(t) == 0):
+        return 0, True  # 纯符号/分隔线/一串标点，不算正文
+    n = count_chars(t)
+    if n == 0:
+        return 0, True
+    if len(s) <= AD_LINE_MAX and rx is not None and rx.search(s) and count_alnum(t) <= 12:
+        return 0, True  # 整行基本就是一句广告
+    if len(s) <= 200 and URL_RE.search(s) and count_alnum(t) <= 12:
+        return 0, True
+    return n, False
+
+
+def line_key(s: str) -> str:
+    """只保留字母数字汉字，用来判断两行是不是同一行内容。"""
+    return "".join(ch for ch in s.lower() if ch.isalnum())
+
+
+def body_line_set(text: str, rx):
+    """正文行集合（每行内容长度 >= 8 才收），用来判断 A 是否包含 B 的全部正文。"""
+    out = set()
+    for raw in text.split("\n"):
+        s = raw.strip(" \t\u3000\u00a0")
+        if not s:
+            continue
+        if s[0] == "第" and CHAPTER_RE.match(s):
+            continue
+        n, noise = line_net(s, rx)
+        if noise or n < 8:
+            continue
+        k = line_key(s)
+        if len(k) >= 8:
+            out.add(k)
+    return out
 
 
 def collect_files(paths, exts=(".txt",), recursive=True, on_step=None):
@@ -498,25 +574,25 @@ def num_to_int(s: str) -> int:
 
 
 def novel_metrics(text: str, rx=None):
-    """轻量统计：一遍扫描同时算正文字数、章数、最大章号、番外篇数，不做全文清理。
+    """轻量统计：一遍扫描同时算净字数、章数、最大章号、番外篇数、正文重复行占比。
 
-    注意 last_num 取的是全文出现过的**最大**章号，不是最后一行解析到的章号。
-    番外经常从「第1章 番外」重新编号，取最后一个会把一本更全的书判成只有 1 章。
+    · chars 是**净字数**：剥掉广告片段、网址、模板水印、纯符号行、空行之后，
+      只数字母数字汉字；行内广告只剥片段，不会整行丢掉正文。
+    · last_num 取全文出现过的**最大**章号（番外常从「第1章」重新编号），
+      但它只是“声明”，不参与主排序，只当提示。
+    · dup_ratio 是正文重复行占比：只用来打低置信标记，不扣净字数。
     """
     chars = 0
+    uniq_chars = 0
     chapters = 0
     last_num = 0
     last_title = ""
     extra = 0
+    seen = set()
     for raw in text.split("\n"):
         s = raw.strip(" \t\u3000\u00a0")
         if not s:
             continue
-        if rx is not None and len(s) <= AD_LINE_MAX and rx.search(s):
-            continue
-        if len(s) <= 200 and ("." in s or "@" in s):
-            if URL_RE.search(s) or EMAIL_RE.search(s):
-                continue
         m = CHAPTER_RE.match(s) if s[0] == "第" else None
         if m:
             chapters += 1
@@ -527,9 +603,22 @@ def novel_metrics(text: str, rx=None):
             continue
         if len(s) <= 40 and EXTRA_RE.match(s):
             extra += 1
-        chars += len(s) - s.count(" ")
+            continue
+        n, noise = line_net(s, rx)
+        if noise or n == 0:
+            continue
+        chars += n
+        k = line_key(s)
+        if len(k) >= 8:
+            if k in seen:
+                continue
+            seen.add(k)
+            uniq_chars += n
+        else:
+            uniq_chars += n
+    dup_ratio = (1 - uniq_chars / chars) if chars else 0.0
     return {"chars": chars, "chapters": chapters, "last_num": last_num,
-            "last_title": last_title, "extra": extra}
+            "last_title": last_title, "extra": extra, "dup_ratio": round(dup_ratio, 4)}
 
 
 VERSION_NOISE = re.compile(
@@ -693,39 +782,148 @@ def scan_versions(files, on_progress=None, should_cancel=None, opt=None,
         if len(rows) < 2:
             continue
 
-        # 先比"到第几章"（取全文最大章号），再比章数、番外、字数
-        best = max(rows, key=lambda r: (r["last_num"], r["chapters"], r.get("extra", 0),
-                                        r["chars"], -name_penalty(r["path"]), r["mtime"]))
-        for r in rows:
-            r["keep"] = r is best
-            ex = r.get("extra", 0)
-            if r is best:
-                if r["last_num"] > 0:
-                    r["reason"] = f"最全：到第{r['last_num']}章 · {r['chapters']}章 · {r['chars']}字"
-                else:
-                    r["reason"] = f"最全：{r['chars']}字（没识别到章节标题）"
-                if ex:
-                    r["reason"] += f" · 番外{ex}篇"
-            elif r["last_num"] < best["last_num"]:
-                r["reason"] = f"旧版：少 {best['last_num'] - r['last_num']} 章"
-                if ex:
-                    r["reason"] += f"，有番外{ex}篇"
-            elif r["chapters"] < best["chapters"]:
-                r["reason"] = f"旧版：少 {best['chapters'] - r['chapters']} 章"
-            elif ex < best.get("extra", 0):
-                r["reason"] = "旧版：没有番外" if not ex else f"旧版：番外少 {best['extra'] - ex} 篇"
-            elif r["chars"] < best["chars"]:
-                r["reason"] = f"旧版：少 {best['chars'] - r['chars']} 字"
-            else:
-                r["reason"] = "内容相同，时间较早"
-            if not extract_author(r["path"]) and len({extract_author(x["path"]) for x in rows} - {""}):
-                r["reason"] += " · 缺作者"
-        rows.sort(key=lambda r: (not r["keep"], -r["last_num"], -r["chars"]))
-        author = next((extract_author(x["path"]) for x in rows if extract_author(x["path"])), "")
-        groups.append({"name": norm_book_name(rows[0]["path"]), "author": author, "rows": rows})
+        rows.sort(key=lambda r: -r["chars"])
+        groups.append(_judge_group(rows, rx))
 
     groups.sort(key=lambda g: g["rows"][0]["path"])
     return groups
+
+
+def _avg_per_chapter(r) -> float:
+    return r["chars"] / r["chapters"] if r["chapters"] else 0.0
+
+
+def _hint(r, best) -> str:
+    """给结论补一句人话：为什么它会输/为什么拿不准。最多两条，别写成小作文。"""
+    bits = []
+    if r["chapters"] and best["chapters"]:
+        if r["chapters"] > best["chapters"]:
+            bits.append(f"多 {r['chapters'] - best['chapters']} 章")
+        elif r["chapters"] < best["chapters"]:
+            bits.append(f"少 {best['chapters'] - r['chapters']} 章")
+    if r.get("extra") and not best.get("extra"):
+        bits.append(f"它有番外{r['extra']}篇")
+    elif best.get("extra") and not r.get("extra"):
+        bits.append("它没有番外")
+    ar, ab = _avg_per_chapter(r), _avg_per_chapter(best)
+    if ar and ab:
+        ratio = ar / ab
+        if ratio >= 1.5:
+            bits.append(f"每章字数多 {ratio:.1f} 倍（疑似并章/重排）")
+        elif ratio <= 0.67:
+            bits.append(f"每章字数只有 {ratio:.0%}（疑似删节）")
+    if r["last_num"] and best["last_num"] and r["last_num"] != best["last_num"]:
+        bits.append(f"章号 {r['last_num']} vs {best['last_num']}")
+    if r["chars"] < best["chars"] and r.get("dup_ratio", 0) >= 0.5:
+        bits.append(f"正文重复行占 {r['dup_ratio']:.0%}（很可能是水印/凑字数）")
+    return "，".join(bits[:2])
+
+def _judge_group(rows, rx):
+    """决定一组里留哪个、哪些只是“待确认”。
+
+    判定顺序：净字数显著差异 → 超集关系 → 内容完全相同 → 低置信不自动删。
+    章号、章数、番外、文件名、时间只写进结论当提示，不单独决定删除。
+    """
+    for r in rows:
+        r.setdefault("pending", False)
+        r.setdefault("keep", False)
+
+    top = rows[0]  # 净字数最多的
+    tol = tolerance(top["chars"])
+    cluster = [r for r in rows if top["chars"] - r["chars"] <= tol]
+    rest = [r for r in rows if top["chars"] - r["chars"] > tol]
+
+    # ① 净字数差超过容差：直接由净字数决定，这是最硬的证据
+    for r in rest:
+        r["keep"] = False
+        r["pending"] = False
+        diff = top["chars"] - r["chars"]
+        r["reason"] = f"旧版：净字数少 {diff}"
+        h = _hint(r, top)
+        if h:
+            r["reason"] += f"（{h}）"
+
+    low_conf = False
+    if len(cluster) == 1:
+        w0 = cluster[0]
+        w0["keep"] = True
+        w0["reason"] = f"最全：净字数 {w0['chars']}"
+        if w0["chapters"]:
+            w0["reason"] += f" · {w0['chapters']}章 · 末章第{w0['last_num']}章"
+        if w0.get("extra"):
+            w0["reason"] += f" · 番外{w0['extra']}篇"
+    else:
+        # ② 净字数在容差内：先看谁包含谁的正文，再看是否完全相同
+        sets = {}
+        for r in cluster:
+            try:
+                text, _ = read_text(r["path"])
+                sets[r["path"]] = body_line_set(text, rx)
+            except OSError:
+                sets[r["path"]] = None
+
+        ok = [r for r in cluster if sets[r["path"]]]
+        winner, why = None, ""
+        if len(ok) == len(cluster):
+            # 超集：某一本的每一行都能在另一本里找到
+            def covers(a, b):
+                return sets[a["path"]] is not None and sets[b["path"]] is not None and sets[b["path"]] <= sets[a["path"]]
+            for r in ok:
+                others = [o for o in ok if o is not r]
+                if all(covers(r, o) for o in others) and any(len(sets[r["path"]] - sets[o["path"]]) > 0 for o in others):
+                    winner, why = r, "正文覆盖了其他版本的全部内容"
+                    break
+            if winner is None and all(sets[r["path"]] == sets[cluster[0]["path"]] for r in ok):
+                winner = max(ok, key=lambda r: r["mtime"])
+                why = "内容完全相同，保留时间较新的那份"
+
+        if winner is not None:
+            for r in cluster:
+                r["keep"] = r is winner
+                r["pending"] = False
+                if r is winner:
+                    r["reason"] = f"最全：净字数 {r['chars']}，{why}"
+                else:
+                    diff = winner["chars"] - r["chars"]
+                    if diff <= 0:
+                        r["reason"] = why
+                    else:
+                        r["reason"] = f"旧版：净字数少 {diff}，{why}"
+                    h = _hint(r, winner)
+                    if h:
+                        r["reason"] += f"（{h}）"
+        else:
+            # ③ 没有强证据：低置信，一个都不自动删
+            low_conf = True
+            best = max(cluster, key=lambda r: (r["chars"], r["mtime"]))
+            for r in cluster:
+                r["keep"] = r is best
+                r["pending"] = not r["keep"]
+                pct = (best["chars"] - r["chars"]) / max(best["chars"], 1) * 100
+                if r is best:
+                    h = _hint(best, max([o for o in cluster if o is not best] or [best],
+                                        key=lambda o: o["chars"]))
+                    r["reason"] = f"低置信：净字数最多，但与其他版本只差 {pct:.1f}%"
+                    if h:
+                        r["reason"] += f"（{h}）"
+                    r["reason"] += "，没有自动删除其他版本"
+                else:
+                    h = _hint(r, best)
+                    r["reason"] = f"待确认：净字数差 {pct:.1f}%"
+                    if h:
+                        r["reason"] += f"（{h}）"
+                    r["reason"] += "，未自动删除"
+
+    missing_author = len({extract_author(x["path"]) for x in rows} - {""}) > 0
+    for r in rows:
+        r["auto_keep"] = r["keep"]
+        if missing_author and not extract_author(r["path"]):
+            r["reason"] += " · 缺作者"
+
+    rows.sort(key=lambda r: (not r["keep"], r["pending"], -r["chars"]))
+    author = next((extract_author(x["path"]) for x in rows if extract_author(x["path"])), "")
+    return {"name": norm_book_name(rows[0]["path"]), "author": author,
+            "rows": rows, "low": low_conf}
 
 
 # ================================================================ 删除 / 备份
@@ -859,7 +1057,7 @@ def run_verscan(argv):
     for g in groups:
         print(f"\n《{g['name']}》 —— {len(g['rows'])} 个版本")
         for r in g["rows"]:
-            flag = "保留" if r["keep"] else "旧版"
+            flag = "保留" if r["keep"] else ("待确认" if r.get("pending") else "旧版")
             print(f"  [{flag}] {os.path.basename(r['path'])}  {r['chars']}字 {r['chapters']}章 "
                   f"末章第{r['last_num']}章 {human_time(r['mtime'])}  {r['reason']}")
     print(f"\n用时 {time.time() - t0:.1f} 秒")

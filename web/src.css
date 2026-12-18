@@ -71,8 +71,10 @@
   .row-child td:first-child { @apply pl-9; }
   .row-child.keep td { @apply bg-white; }
   .row-child.drop td { @apply bg-white text-muted; }
+  .row-child.wait td { @apply bg-white; }
   .tag { @apply inline-flex items-center rounded-md px-2 py-0.5 text-xs; }
   .tag-keep { @apply bg-primary-soft text-primary; }
   .tag-drop { @apply bg-slate-100 text-muted; }
+  .tag-wait { @apply border border-line bg-white text-ink; }
   .thead-wrap { @apply max-h-[460px] overflow-auto rounded-lg border border-line; }
 }
