@@ -45,7 +45,7 @@
 - 只分析「确实有两个以上版本」的书，单本文件不读内容，所以很快
 - 按字节报进度并估算剩余时间，随时可取消
 
-<p align="center"><img src="assets/shot-compare.png" width="780" alt="对比小说版本：每本书列出版本、字数、章数、最后一章，结论写明少几章"></p>
+<p align="center"><img src="assets/shot-compare-2.png" width="780" alt="对比小说版本：每本书列出版本、字数、章数、最后一章，结论写明少几章"></p>
 
 ---
 
