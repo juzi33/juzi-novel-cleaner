@@ -39,8 +39,19 @@ async function api(path, body) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body || {}),
   });
-  if (!res.ok) throw new Error((await res.text()) || res.statusText);
-  return res.json();
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    let msg = data && data.error ? String(data.error) : text || res.statusText;
+    msg = msg.trim().split("\n").filter(Boolean).pop() || msg;
+    throw new Error(msg);
+  }
+  return data || {};
 }
 
 let toastTimer = null;
@@ -96,6 +107,7 @@ const RULES = [
 
 const state = {
   tab: "clean",
+  picking: false,
   opt: null,
   clean: { files: [], task: null, busy: false },
   dup: { groups: [], task: null, busy: false, expanded: new Set(), focus: null },
@@ -161,14 +173,36 @@ function renderCleanList() {
     .join("");
 }
 
-async function addPaths(kind) {
-  const r = await api("/api/pick", { kind });
-  if (r.paths && r.paths.length) {
-    const set = new Set(state.clean.files);
-    r.paths.forEach((p) => set.add(p));
-    state.clean.files = [...set];
-    renderCleanList();
+async function pickPaths(kind) {
+  // 系统的选择窗口可能被浏览器挡住，所以先给出可读的提示，超时也一定会有反馈
+  if (state.picking) {
+    toast("选择窗口已经打开了，先把那个窗口关掉再点。", "error");
+    return null;
   }
+  state.picking = true;
+  toast("已打开系统的选择窗口。如果没看到，按 Alt+Tab 或看一下任务栏。", "info");
+  try {
+    const r = await api("/api/pick", { kind });
+    if (r.error) {
+      toast(r.error, "error");
+      return null;
+    }
+    return r.paths && r.paths.length ? r.paths : null;
+  } catch (e) {
+    toast("打开选择窗口失败：" + (e.message || e) + "\n可以直接在上面的输入框里粘贴文件夹路径。", "error");
+    return null;
+  } finally {
+    state.picking = false;
+  }
+}
+
+async function addPaths(kind) {
+  const paths = await pickPaths(kind);
+  if (!paths) return;
+  const set = new Set(state.clean.files);
+  paths.forEach((p) => set.add(p));
+  state.clean.files = [...set];
+  renderCleanList();
 }
 
 async function cleanPreview() {
@@ -306,37 +340,60 @@ function bindTableEvents(kind) {
 async function startGroupScan(kind, dirOverride) {
   const st = state[kind];
   if (st.busy) return;
-  let dir = dirOverride;
+  let dir = dirOverride != null ? String(dirOverride).trim() : "";
   if (!dir) {
-    const r = await api("/api/pick", { kind: "folder" });
-    if (!r.paths || !r.paths.length) return;
-    dir = r.paths[0];
+    const picked = await pickPaths("folder");
+    dir = picked && picked.length ? picked[0] : "";
   }
   const ignoreAds = kind === "dup" ? $("#dup-ignore-ads").checked : false;
 
-  let res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds });
-  if (res.need_confirm) {
-    const secs = Math.max(1, Math.round(res.bytes / (40 * 1024 * 1024)));
-    const ok = await confirmDialog({
-      title: "扫描范围比较大",
-      body: `要分析 ${res.files} 个文件，约 ${sizeText(res.bytes)}。\n普通硬盘大概要 ${secs} 秒到 ${Math.max(2, Math.round(secs / 2))} 分钟。\n\n进度条和数字在动就说明它在干活，随时可以取消。要继续吗？`,
-      okText: "继续",
-    });
-    if (!ok) return;
-    res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds, confirm: true });
+  if (!dir) {
+    st.busy = false;
+    return;
   }
-  if (res.error) return toast(res.error, "error");
 
   st.busy = true;
-  st.groups = [];
-  st.expanded = new Set();
-  st.dir = dir;
-  renderGroupTable(kind);
-  $(`#${kind}-log`).textContent = "";
-  $(`#${kind}-status`).textContent = "正在列出文件…";
-  $(`#${kind}-cancel`).disabled = false;
-  st.task = res.task;
-  pollTask(kind);
+  $(`#${kind}-status`).textContent = "正在检查文件夹…";
+  try {
+    let res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds });
+    if (res.need_confirm) {
+      st.busy = false;
+      const secs = Math.max(1, Math.round(res.bytes / (40 * 1024 * 1024)));
+      const ok = await confirmDialog({
+        title: "扫描范围比较大",
+        body: `要分析 ${res.files} 个文件，约 ${sizeText(res.bytes)}。\n普通硬盘大概要 ${secs} 秒到 ${Math.max(2, Math.round(secs / 2))} 分钟。\n\n进度条和数字在动就说明它在干活，随时可以取消。要继续吗？`,
+        okText: "继续",
+      });
+      if (!ok) {
+        $(`#${kind}-status`).textContent = "已取消";
+        return;
+      }
+      st.busy = true;
+      res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds, confirm: true });
+    }
+    if (res.error) throw new Error(res.error);
+
+    st.groups = [];
+    st.expanded = new Set();
+    st.dir = dir;
+    renderGroupTable(kind);
+    $(`#${kind}-log`).textContent = "";
+    $(`#${kind}-status`).textContent = "正在列出文件…";
+    $(`#${kind}-cancel`).disabled = false;
+    st.task = res.task;
+    pollTask(kind);
+  } catch (e) {
+    st.busy = false;
+    $(`#${kind}-status`).textContent = "没能开始扫描";
+    toast(String(e.message || e), "error");
+  }
+}
+
+function scanTypedPath(kind) {
+  const el = $(`#${kind}-path`);
+  const v = el ? el.value.trim().replace(/^"+|"+$/g, "") : "";
+  if (!v) return toast("先把文件夹路径粘贴到输入框里（资源管理器地址栏可以直接复制）", "error");
+  startGroupScan(kind, v);
 }
 
 async function pollTask(kind) {
@@ -473,8 +530,8 @@ async function boot() {
   $('[data-act="clean-clear"]').onclick = () => { state.clean.files = []; renderCleanList(); };
   $('[data-act="clean-remove"]').onclick = () => { state.clean.files = []; renderCleanList(); };
   $('[data-act="pick-out"]').onclick = async () => {
-    const r = await api("/api/pick", { kind: "folder" });
-    if (r.paths && r.paths.length) $("#out-dir").value = r.paths[0];
+    const picked = await pickPaths("folder");
+    if (picked && picked.length) $("#out-dir").value = picked[0];
   };
   $('[data-act="clean-preview"]').onclick = cleanPreview;
   $('[data-act="clean-run"]').onclick = cleanRun;
@@ -516,6 +573,14 @@ async function boot() {
     renderGroupTable("ver");
   };
   $('[data-act="ver-exec"]').onclick = () => execGroup("ver");
+  $('[data-act="ver-scan-path"]').onclick = () => scanTypedPath("ver");
+  $('[data-act="dup-scan-path"]').onclick = () => scanTypedPath("dup");
+  ["dup-path", "ver-path"].forEach((id) => {
+    const el = $(`#${id}`);
+    if (el) el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") scanTypedPath(id.split("-")[0]);
+    });
+  });
 
   // 心跳：页面关掉后本地服务会自动退出
   const ping = () => fetch("/api/ping", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});

@@ -323,15 +323,16 @@ def preview_clean(files: list, rules: dict, limit: int = 2600) -> str:
 
 
 # ------------------------------------------------------------------ 原生对话框（主线程）
-def _ask_folder() -> str:
+def _ask_folder(root=None) -> str:
     from tkinter import filedialog
-    return filedialog.askdirectory(title="选择文件夹") or ""
+    return filedialog.askdirectory(title="选择文件夹", parent=root) or ""
 
 
-def _ask_files() -> list:
+def _ask_files(root=None) -> list:
     from tkinter import filedialog
     return list(filedialog.askopenfilenames(
         title="选择要清理的文件",
+        parent=root,
         filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")]))
 
 
@@ -341,6 +342,11 @@ def ui_main_loop():
     root = tk.Tk()
     root.withdraw()
     root.title("橘子小说清理器")
+    # 让弹出来的选择窗口一定在最前面（否则可能藏在浏览器后面，用户以为没反应）
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
     while not STOP.is_set():
         try:
             kind, box = UI_Q.get(timeout=0.15)
@@ -351,11 +357,21 @@ def ui_main_loop():
                 pass
             continue
         try:
+            try:
+                root.attributes("-topmost", True)
+                root.lift()
+                root.focus_force()
+            except Exception:
+                pass
             if kind == "folder":
-                p = _ask_folder()
+                p = _ask_folder(root)
                 box["paths"] = [p] if p else []
             else:
-                box["paths"] = [p for p in _ask_files() if p]
+                box["paths"] = [p for p in _ask_files(root) if p]
+            try:
+                root.attributes("-topmost", False)
+            except Exception:
+                pass
         except Exception:
             box["paths"] = []
             box["error"] = traceback.format_exc(limit=2)
@@ -366,11 +382,27 @@ def ui_main_loop():
         pass
 
 
-def ask_native(kind: str, timeout: float = 300.0) -> list:
-    box = {"paths": [], "done": threading.Event()}
-    UI_Q.put((kind, box))
-    box["done"].wait(timeout)
-    return box.get("paths") or []
+DIALOG_LOCK = threading.Lock()
+
+
+def ask_native(kind: str, timeout: float = 180.0) -> tuple:
+    """返回 (paths, error)。同一时间只允许一个系统窗口，避免点第二次毫无反应。"""
+    if not DIALOG_LOCK.acquire(blocking=False):
+        return [], "已经有一个选择窗口打开了：看一下任务栏/屏幕底部，或者直接在上面粘贴文件夹路径。"
+    try:
+        box = {"paths": [], "done": threading.Event()}
+        UI_Q.put((kind, box))
+        if not box["done"].wait(timeout):
+            # 把可能堆积的旧请求清掉，避免后面点了还是没反应
+            try:
+                while True:
+                    UI_Q.get_nowait()
+            except queue.Empty:
+                pass
+            return [], "系统选择窗口没有响应（可能被浏览器挡住了）。可以按 Alt+Tab 找出来，或直接在页面里粘贴文件夹路径。"
+        return box.get("paths") or [], (box.get("error") or None)
+    finally:
+        DIALOG_LOCK.release()
 
 
 # ------------------------------------------------------------------ HTTP
@@ -473,7 +505,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _pick(self, body):
         kind = body.get("kind") or "folder"
-        paths = ask_native("folder" if kind == "folder" else "files")
+        paths, err = ask_native("folder" if kind == "folder" else "files")
+        if err and not paths:
+            return self._json({"paths": [], "error": err.strip().splitlines()[-1][:300]})
         return self._json({"paths": paths})
 
     def _scan(self, body):
