@@ -241,6 +241,24 @@ def count_chars(s: str) -> int:
     return sum(1 for ch in s if not ch.isspace())
 
 
+# 拼音／拉丁化版本的识别线：字母太多、汉字太少。第一次只用来“请用户自己看”，不自动删。
+PINYIN_LATIN = 0.35
+PINYIN_HAN_MAX = 0.50
+NORMAL_HAN = 0.85
+
+
+def count_han_latin(s: str):
+    """返回（汉字数，字母数）。拼音带调号（ā ǔ ǚ）也算字母。"""
+    han = lat = 0
+    for ch in s:
+        o = ord(ch)
+        if 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF or 0xF900 <= o <= 0xFAFF:
+            han += 1
+        elif ch.isalpha():
+            lat += 1
+    return han, lat
+
+
 def line_net(s: str, rx):
     """单行的净字数：行内广告只剥掉片段，剩下的正文照常计字。
 
@@ -588,6 +606,8 @@ def novel_metrics(text: str, rx=None):
     last_num = 0
     last_title = ""
     extra = 0
+    han_total = 0
+    lat_total = 0
     seen = set()
     for raw in text.split("\n"):
         s = raw.strip(" \t\u3000\u00a0")
@@ -608,6 +628,9 @@ def novel_metrics(text: str, rx=None):
         if noise or n == 0:
             continue
         chars += n
+        h, l = count_han_latin(s)
+        han_total += h
+        lat_total += l
         k = line_key(s)
         if len(k) >= 8:
             if k in seen:
@@ -617,8 +640,11 @@ def novel_metrics(text: str, rx=None):
         else:
             uniq_chars += n
     dup_ratio = (1 - uniq_chars / chars) if chars else 0.0
+    han_ratio = (han_total / chars) if chars else 0.0
+    latin_ratio = (lat_total / chars) if chars else 0.0
     return {"chars": chars, "chapters": chapters, "last_num": last_num,
-            "last_title": last_title, "extra": extra, "dup_ratio": round(dup_ratio, 4)}
+            "last_title": last_title, "extra": extra, "dup_ratio": round(dup_ratio, 4),
+            "han_ratio": round(han_ratio, 4), "latin_ratio": round(latin_ratio, 4)}
 
 
 VERSION_NOISE = re.compile(
@@ -818,15 +844,49 @@ def _hint(r, best) -> str:
         bits.append(f"正文重复行占 {r['dup_ratio']:.0%}（很可能是水印/凑字数）")
     return "，".join(bits[:2])
 
+def _pin_split(rows):
+    """同一组里既有“拼音/拉丁化版”又有正常汉字版时，返回 (拼音版们, 正常版们)。
+
+    只认两头的强特征：字母 ≥35% 且汉字 ≤50% 算拼音版；汉字 ≥85% 算正常版。
+    中间地带的（注音混排、夹英文段落）不触发，照旧走自动判定。
+    """
+    pin = [r for r in rows
+           if r.get("latin_ratio", 0) >= PINYIN_LATIN and r.get("han_ratio", 1) <= PINYIN_HAN_MAX]
+    norm = [r for r in rows if r.get("han_ratio", 0) >= NORMAL_HAN]
+    if pin and norm:
+        return pin, norm
+    return [], []
+
+
 def _judge_group(rows, rx):
     """决定一组里留哪个、哪些只是“待确认”。
 
-    判定顺序：净字数显著差异 → 超集关系 → 内容完全相同 → 低置信不自动删。
+    判定顺序：拼音版并排（交给用户）→ 净字数显著差异 → 超集关系 → 内容完全相同 → 低置信不自动删。
     章号、章数、番外、文件名、时间只写进结论当提示，不单独决定删除。
     """
     for r in rows:
         r.setdefault("pending", False)
         r.setdefault("keep", False)
+
+    # ⓪ 拼音版 / 正常版并排：这种只能人眼看，程序一个都不动
+    pin, _norm = _pin_split(rows)
+    if pin:
+        for r in rows:
+            r["keep"] = False
+            r["pending"] = True
+            lat = r.get("latin_ratio", 0) * 100
+            han = r.get("han_ratio", 0) * 100
+            if r in pin:
+                r["reason"] = f"疑似拼音版：字母占 {lat:.0f}%、汉字 {han:.0f}% · 两版都留着，你自己看一眼"
+            elif r in _norm:
+                r["reason"] = f"正常版：汉字占 {han:.0f}% · 两版都留着，你自己看一眼"
+            else:
+                r["reason"] = "两版都留着，你自己看一眼"
+            r["auto_keep"] = False
+        rows.sort(key=lambda r: -r.get("han_ratio", 0))
+        author = next((extract_author(x["path"]) for x in rows if extract_author(x["path"])), "")
+        return {"name": norm_book_name(rows[0]["path"]), "author": author,
+                "rows": rows, "low": False, "manual": True}
 
     top = rows[0]  # 净字数最多的
     tol = tolerance(top["chars"])
@@ -923,7 +983,7 @@ def _judge_group(rows, rx):
     rows.sort(key=lambda r: (not r["keep"], r["pending"], -r["chars"]))
     author = next((extract_author(x["path"]) for x in rows if extract_author(x["path"])), "")
     return {"name": norm_book_name(rows[0]["path"]), "author": author,
-            "rows": rows, "low": low_conf}
+            "rows": rows, "low": low_conf, "manual": False}
 
 
 # ================================================================ 删除 / 备份

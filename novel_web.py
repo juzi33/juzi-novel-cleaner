@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import subprocess
 import threading
 import time
 import traceback
@@ -106,11 +107,12 @@ def load_cache() -> dict:
             d = json.load(f)
         if not isinstance(d, dict):
             return {}
-        # v4.4 起指标里多了 extra（番外篇数）、v4.5 起多了 dup_ratio（重复行占比），
-        # 旧条目缺这些项就丢掉重算，免得拿旧算法算出来的数继续判断
+        # v4.4 起指标里多了 extra（番外篇数）、v4.5 起多了 dup_ratio（重复行占比）、
+        # v4.5.1 起多了 han_ratio/latin_ratio（认拼音版），旧条目缺这些项就丢掉重算
         return {k: v for k, v in d.items()
                 if isinstance(v, dict) and isinstance(v.get("m"), dict)
-                and "extra" in v["m"] and "dup_ratio" in v["m"]}
+                and "extra" in v["m"] and "dup_ratio" in v["m"]
+                and "han_ratio" in v["m"]}
     except Exception:
         return {}
 
@@ -170,7 +172,8 @@ def ser_rows_ver(groups) -> list:
             })
         author = g.get("author") or ""
         label = f"《{g['name']}》" + (f"  作者：{author}" if author else "") + f"  共 {len(rows)} 个版本"
-        out.append({"label": label, "rows": rows, "low": bool(g.get("low"))})
+        out.append({"label": label, "rows": rows, "low": bool(g.get("low")),
+                    "manual": bool(g.get("manual"))})
     return out
 
 
@@ -475,6 +478,8 @@ class Handler(BaseHTTPRequestHandler):
                 LAST_SEEN["t"] = time.time()
                 LAST_SEEN["seen"] = True
                 return self._json({"ok": True})
+            if path == "/api/reveal":
+                return self._reveal(body)
             if path == "/api/quit":
                 threading.Thread(target=shutdown, daemon=True).start()
                 return self._json({"ok": True})
@@ -551,6 +556,21 @@ class Handler(BaseHTTPRequestHandler):
         t = TASKS.get(body.get("task") or "")
         if t:
             t.cancel.set()
+        return self._json({"ok": True})
+
+    def _reveal(self, body):
+        """在资源管理器里打开文件所在文件夹并选中它——不删不读，只是让用户自己看。"""
+        p = str(body.get("path") or "").strip().strip('"')
+        if not p or not os.path.exists(p):
+            return self._json({"error": "这个文件已经不在了（可能被移走或改名）"}, 404)
+        try:
+            if os.name == "nt":
+                # 路径里常有空格和中文，按 explorer 认的写法拼成一条：explorer /select,"<path>"
+                subprocess.Popen(f'explorer /select,"{os.path.normpath(p)}"')
+            else:
+                subprocess.Popen(["open", "-R", p])
+        except Exception as e:
+            return self._json({"error": str(e)}, 500)
         return self._json({"ok": True})
 
     def _progress(self):

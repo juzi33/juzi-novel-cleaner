@@ -277,6 +277,7 @@ function renderGroupTable(kind, keepView) {
       ${stats}
       <td><div class="flex flex-wrap items-center gap-1">
         ${(() => {
+          if (g.manual) return `<span class="tag tag-wait">需要你决定</span>`;
           const nWait = g.rows.filter((r) => r.pending && !r.keep).length;
           const nDrop = g.rows.filter((r) => !r.keep && !r.pending).length;
           return (
@@ -296,7 +297,12 @@ function renderGroupTable(kind, keepView) {
             <span class="box ${r.keep ? "border-primary bg-primary" : ""}">
               ${r.keep ? `<span class="text-white">${icon("check", "h-3 w-3")}</span>` : ""}
             </span>
-            <span class="min-w-0 truncate ${r.keep ? "" : "text-muted"}" title="${escapeHtml(r.path)}">${escapeHtml(r.name)}</span>
+            <span class="min-w-0 flex-1 truncate ${r.keep ? "" : "text-muted"}" title="${escapeHtml(r.path)}">${escapeHtml(r.name)}</span>
+            ${
+              g.manual
+                ? `<button type="button" class="btn-reveal" data-reveal="${escapeHtml(r.path)}" title="打开文件所在位置，自己比一比" aria-label="打开文件所在位置">${icon("folder-open", "h-3.5 w-3.5")}</button>`
+                : ""
+            }
           </div>
         </td>
         ${
@@ -341,15 +347,25 @@ function renderGroupTable(kind, keepView) {
   const wait = st.groups.reduce((a, g) => a + g.rows.filter((r) => r.pending && !r.keep).length, 0);
   const removed = st.groups.reduce((a, g) => a + g.rows.filter((r) => !r.keep && !r.pending).length, 0);
   const waste = st.groups.reduce((a, g) => a + g.rows.filter((r) => !r.keep && !r.pending).reduce((b, r) => b + (r.size || 0), 0), 0);
+  const manualGroups = st.groups.filter((g) => g.manual).length;
   $(`#${kind}-summary`).textContent =
     st.busy
       ? "正在扫描…"
-      : `${st.groups.length} 组 · ${total} 个文件    保留 ${kept}${wait ? `    待确认 ${wait}（不会删）` : ""}    可移除 ${removed}    可省 ${sizeText(waste)}`;
+      : `${st.groups.length} 组 · ${total} 个文件    保留 ${kept}${wait ? `    待确认 ${wait}（不会删）` : ""}${manualGroups ? `    ${manualGroups} 组需要你决定` : ""}    可移除 ${removed}    可省 ${sizeText(waste)}`;
 }
 
 function bindTableEvents(kind) {
   const host = $(`#${kind}-table`);
   host.addEventListener("click", (ev) => {
+    // 「打开位置」不看文件内容、也不改结论，只是把资源管理器叫出来让用户自己比
+    const rev = ev.target.closest("[data-reveal]");
+    if (rev) {
+      ev.stopPropagation();
+      api("/api/reveal", { path: rev.dataset.reveal }).then((r) => {
+        if (r && r.error) toast(r.error, "error");
+      });
+      return;
+    }
     const tr = ev.target.closest("tr[data-group]");
     if (!tr) return;
     const st = state[kind];
@@ -485,7 +501,12 @@ async function pollTask(kind) {
       return;
     }
     st.groups = r.groups || [];
-    st.expanded = new Set(st.groups.length <= 30 ? st.groups.map((_, i) => i) : []);
+    // 需要你决定的组默认展开，省得再点一次
+    const manualIdx = st.groups.map((g, i) => (g.manual ? i : -1)).filter((i) => i >= 0);
+    st.expanded = new Set([
+      ...(st.groups.length <= 30 ? st.groups.map((_, i) => i) : []),
+      ...manualIdx,
+    ]);
     renderGroupTable(kind);
     if (status) status.textContent = `扫描完成：${st.groups.length} 组`;
     toast(`扫描完成：${st.groups.length} 组`);
@@ -504,9 +525,12 @@ async function execGroup(kind) {
   const way = $(`#${kind}-way`).value;
   const size = st.groups.flatMap((g) => g.rows).filter((r) => !r.keep && !r.pending).reduce((a, r) => a + (r.size || 0), 0);
   const list = victims.slice(0, 10).map((p) => "  " + p.split("\\").pop()).join("\n");
+  const nManual = st.groups.filter((g) => g.manual).length;
   const ok = await confirmDialog({
     title: "确认处理这些文件？",
-    body: `共 ${victims.length} 个文件，约 ${sizeText(size)}\n方式：${WAYS.find((w) => w[0] === way)[1]}\n\n只有你点「确认」才会动手。`,
+    body: `共 ${victims.length} 个文件，约 ${sizeText(size)}\n方式：${WAYS.find((w) => w[0] === way)[1]}`
+      + (nManual ? `\n\n另有 ${nManual} 组「需要你决定」，本次不会动。` : "")
+      + `\n\n只有你点「确认」才会动手。`,
     list: victims.length > 10 ? list + `\n  …等共 ${victims.length} 个` : list,
     okText: way === "delete" ? "永久删除" : "确认",
   });

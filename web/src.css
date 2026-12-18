@@ -76,5 +76,6 @@
   .tag-keep { @apply bg-primary-soft text-primary; }
   .tag-drop { @apply bg-slate-100 text-muted; }
   .tag-wait { @apply border border-line bg-white text-ink; }
+  .btn-reveal { @apply shrink-0 rounded-md border border-line bg-white px-1.5 py-0.5 text-[11px] text-muted transition-colors hover:border-primary hover:text-primary; }
   .thead-wrap { @apply max-h-[460px] overflow-auto rounded-lg border border-line; }
 }
