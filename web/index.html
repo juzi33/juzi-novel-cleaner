@@ -114,7 +114,7 @@
       <div class="rounded-xl border border-line bg-card p-6 shadow-sm">
         <div class="flex flex-wrap items-center gap-2">
           <button data-act="dup-scan" class="btn btn-primary"><span data-icon="folder-search"></span>选择文件夹并扫描</button>
-          <button data-act="dup-cancel" class="btn btn-secondary" disabled><span data-icon="x"></span>取消</button>
+          <button data-act="dup-cancel" id="dup-cancel" class="btn btn-secondary" disabled><span data-icon="x"></span>取消</button>
           <button data-act="dup-restore" class="btn btn-secondary"><span data-icon="refresh"></span>恢复自动建议</button>
           <button data-act="dup-keep" class="btn btn-secondary"><span data-icon="check"></span>保留选中项</button>
           <span class="ml-auto text-sm text-muted" id="dup-summary">未扫描</span>
@@ -151,7 +151,7 @@
       <div class="rounded-xl border border-line bg-card p-6 shadow-sm">
         <div class="flex flex-wrap items-center gap-2">
           <button data-act="ver-scan" class="btn btn-primary"><span data-icon="folder-search"></span>选择文件夹并扫描</button>
-          <button data-act="ver-cancel" class="btn btn-secondary" disabled><span data-icon="x"></span>取消</button>
+          <button data-act="ver-cancel" id="ver-cancel" class="btn btn-secondary" disabled><span data-icon="x"></span>取消</button>
           <button data-act="ver-restore" class="btn btn-secondary"><span data-icon="refresh"></span>恢复自动建议</button>
           <button data-act="ver-keep" class="btn btn-secondary"><span data-icon="check"></span>保留选中项</button>
           <span class="ml-auto text-sm text-muted" id="ver-summary">未扫描</span>
@@ -183,7 +183,7 @@
 
   <footer class="flex items-center justify-between border-t border-line py-4 text-xs text-muted">
     <span>所有处理都在本机完成，不上传、不需要账号。</span>
-    <span>v4.2</span>
+    <span>v4.3</span>
   </footer>
 </div>
 

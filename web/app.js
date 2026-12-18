@@ -377,9 +377,12 @@ async function startGroupScan(kind, dirOverride) {
     st.expanded = new Set();
     st.dir = dir;
     renderGroupTable(kind);
-    $(`#${kind}-log`).textContent = "";
-    $(`#${kind}-status`).textContent = "正在列出文件…";
-    $(`#${kind}-cancel`).disabled = false;
+    const logEl = $(`#${kind}-log`);
+    const stEl = $(`#${kind}-status`);
+    const cancelEl = $(`#${kind}-cancel`);
+    if (logEl) logEl.textContent = "";
+    if (stEl) stEl.textContent = "正在列出文件…";
+    if (cancelEl) cancelEl.disabled = false;
     st.task = res.task;
     pollTask(kind);
   } catch (e) {
@@ -411,16 +414,16 @@ async function pollTask(kind) {
   const status = $(`#${kind}-status`);
   const log = $(`#${kind}-log`);
 
+  const pct = `${r.total ? Math.min(100, (r.done / r.total) * 100) : 0}%`;
+  if (bar) bar.style.width = pct;
   if (r.unit === "bytes") {
     const doneMb = (r.done / 1048576).toFixed(1);
     const totalMb = (r.total / 1048576).toFixed(1);
-    bar.style.width = `${r.total ? Math.min(100, (r.done / r.total) * 100) : 0}%`;
-    status.textContent = `${r.label || "已分析"} ${doneMb} MB / ${totalMb} MB${r.eta != null ? ` · 约剩 ${r.eta} 秒` : ""}`;
+    if (status) status.textContent = `${r.label || "已分析"} ${doneMb} MB / ${totalMb} MB${r.eta != null ? ` · 约剩 ${r.eta} 秒` : ""}`;
   } else {
-    bar.style.width = `${r.total ? Math.min(100, (r.done / r.total) * 100) : 0}%`;
-    status.textContent = `${r.label || "处理中"} ${r.done}/${r.total}${r.eta != null ? ` · 约剩 ${r.eta} 秒` : ""}`;
+    if (status) status.textContent = `${r.label || "处理中"} ${r.done}/${r.total}${r.eta != null ? ` · 约剩 ${r.eta} 秒` : ""}`;
   }
-  if (r.logs && r.logs.length) {
+  if (log && r.logs && r.logs.length) {
     log.textContent = r.logs.join("\n");
     log.scrollTop = log.scrollHeight;
   }
@@ -432,26 +435,28 @@ async function pollTask(kind) {
 
   st.busy = false;
   st.task = null;
-  bar.style.width = r.state === "done" ? "100%" : "0%";
+  if (bar) bar.style.width = r.state === "done" ? "100%" : "0%";
   const cancelBtn = $(`#${kind}-cancel`);
   if (cancelBtn) cancelBtn.disabled = true;
 
   if (r.state === "done") {
     if (kind === "clean") {
-      $("#clean-status").textContent = "清理完成";
-      $("#clean-preview").textContent = r.text || "";
+      const cs = $("#clean-status");
+      if (cs) cs.textContent = "清理完成";
+      const cp = $("#clean-preview");
+      if (cp) cp.textContent = r.text || "";
       toast("清理完成，结果已写入输出目录");
       return;
     }
     st.groups = r.groups || [];
     st.expanded = new Set(st.groups.length <= 30 ? st.groups.map((_, i) => i) : []);
     renderGroupTable(kind);
-    status.textContent = `扫描完成：${st.groups.length} 组`;
+    if (status) status.textContent = `扫描完成：${st.groups.length} 组`;
     toast(`扫描完成：${st.groups.length} 组`);
   } else if (r.state === "cancelled") {
-    status.textContent = "已取消（没有改动任何文件）";
+    if (status) status.textContent = "已取消（没有改动任何文件）";
   } else {
-    status.textContent = "出错了";
+    if (status) status.textContent = "出错了";
     toast(r.error || "扫描出错", "error");
   }
 }
