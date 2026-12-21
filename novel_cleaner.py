@@ -756,7 +756,7 @@ def plan_versions(files):
 
 
 def scan_versions(files, on_progress=None, should_cancel=None, opt=None,
-                  cache=None, on_plan=None, plan=None):
+                  cache=None, on_plan=None, plan=None, deep=False):
     """只分析“确实有两个以上版本”的书，其余文件直接跳过——这是变快的核心。
 
     on_progress(done_bytes, total_bytes, path)：按字节报进度，前端才能算出剩余时间。
@@ -809,7 +809,7 @@ def scan_versions(files, on_progress=None, should_cancel=None, opt=None,
             continue
 
         rows.sort(key=lambda r: -r["chars"])
-        groups.append(_judge_group(rows, rx))
+        groups.append(_judge_group(rows, rx, deep=deep))
 
     groups.sort(key=lambda g: g["rows"][0]["path"])
     return groups
@@ -858,11 +858,43 @@ def _pin_split(rows):
     return [], []
 
 
-def _judge_group(rows, rx):
+# 深度扫描的相似度阈值
+SIM_COVER_FULL = 0.95   # 覆盖率 ≥ 95%：正文完整覆盖
+SIM_JAC_SIMILAR = 0.60  # 重合度 ≥ 60%：高度相似
+SIM_JAC_PARTIAL = 0.30  # 覆盖率/重合度 ≥ 30%：正文部分重叠
+
+
+def pair_similarity(a_set, b_set):
+    """(覆盖率, 重合度)。覆盖率 = 共同行 ÷ 较少那本的行数；重合度 = 共同行 ÷ 两边总行数。"""
+    if not a_set or not b_set:
+        return 0.0, 0.0
+    inter = len(a_set & b_set)
+    cover = inter / min(len(a_set), len(b_set))
+    jac = inter / len(a_set | b_set)
+    return round(cover, 4), round(jac, 4)
+
+
+def sim_label(cover, jac, equal, superset):
+    """给一组两本之间的相似度打一个人看得懂的标签。只作参考，不参与自动删除。"""
+    if equal:
+        return "完全相同"
+    if superset:
+        return "完整包含"
+    if cover >= SIM_COVER_FULL:
+        return "正文完整覆盖"
+    if jac >= SIM_JAC_SIMILAR:
+        return "高度相似"
+    if max(cover, jac) >= SIM_JAC_PARTIAL:
+        return "正文部分重叠"
+    return "无法确认"
+
+
+def _judge_group(rows, rx, deep=False):
     """决定一组里留哪个、哪些只是“待确认”。
 
     判定顺序：拼音版并排（交给用户）→ 净字数显著差异 → 超集关系 → 内容完全相同 → 低置信不自动删。
     章号、章数、番外、文件名、时间只写进结论当提示，不单独决定删除。
+    deep=True 时额外算覆盖率/重合度并打相似度标签，标签只作参考，不放宽删除规则。
     """
     for r in rows:
         r.setdefault("pending", False)
@@ -893,6 +925,16 @@ def _judge_group(rows, rx):
     cluster = [r for r in rows if top["chars"] - r["chars"] <= tol]
     rest = [r for r in rows if top["chars"] - r["chars"] > tol]
 
+    # 深度扫描：整组正文行集合先备好，后面算覆盖率/重合度用（不影响自动判定）
+    deep_sets = {}
+    if deep:
+        for r in rows:
+            try:
+                text, _ = read_text(r["path"])
+                deep_sets[r["path"]] = body_line_set(text, rx)
+            except OSError:
+                deep_sets[r["path"]] = None
+
     # ① 净字数差超过容差：直接由净字数决定，这是最硬的证据
     for r in rest:
         r["keep"] = False
@@ -916,6 +958,9 @@ def _judge_group(rows, rx):
         # ② 净字数在容差内：先看谁包含谁的正文，再看是否完全相同
         sets = {}
         for r in cluster:
+            if deep:
+                sets[r["path"]] = deep_sets.get(r["path"])
+                continue
             try:
                 text, _ = read_text(r["path"])
                 sets[r["path"]] = body_line_set(text, rx)
@@ -979,6 +1024,25 @@ def _judge_group(rows, rx):
         r["auto_keep"] = r["keep"]
         if missing_author and not extract_author(r["path"]):
             r["reason"] += " · 缺作者"
+
+    # 深度扫描：以净字数最多的那本为参照，给其余版本算覆盖率/重合度和标签
+    if deep:
+        ref = max(rows, key=lambda r: r["chars"])
+        ref_set = deep_sets.get(ref["path"])
+        for r in rows:
+            if r is ref:
+                r["sim_cover"], r["sim_jac"], r["sim_label"] = 1.0, 1.0, "完全相同"
+                continue
+            rs = deep_sets.get(r["path"])
+            if not ref_set or not rs:
+                r["sim_label"] = ""
+                continue
+            cover, jac = pair_similarity(ref_set, rs)
+            r["sim_cover"], r["sim_jac"] = cover, jac
+            r["sim_label"] = sim_label(cover, jac, ref_set == rs, rs <= ref_set)
+    else:
+        for r in rows:
+            r.setdefault("sim_label", "")
 
     rows.sort(key=lambda r: (not r["keep"], r["pending"], -r["chars"]))
     author = next((extract_author(x["path"]) for x in rows if extract_author(x["path"])), "")

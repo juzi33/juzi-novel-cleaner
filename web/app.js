@@ -111,8 +111,29 @@ const state = {
   opt: null,
   clean: { files: [], task: null, busy: false },
   dup: { groups: [], task: null, busy: false, expanded: new Set(), focus: null },
-  ver: { groups: [], task: null, busy: false, expanded: new Set(), focus: null },
+  ver: { groups: [], task: null, busy: false, expanded: new Set(), focus: null, filter: "all" },
 };
+
+const preview = { gi: null, sides: [], cache: {} };
+
+const FILTERS = [
+  ["all", "全部"],
+  ["keep", "保留"],
+  ["pending", "待确认"],
+  ["manual", "需要你决定"],
+  ["drop", "可移除"],
+];
+
+function verCat(r, g) {
+  if (g.manual) return "manual";
+  if (r.keep) return "keep";
+  if (r.pending) return "pending";
+  return "drop";
+}
+
+function pct(v) {
+  return v == null || isNaN(v) ? "—" : Math.round(v * 100) + "%";
+}
 
 const WAYS = [
   ["backup", "移到备份文件夹（推荐，可随时找回）"],
@@ -239,6 +260,17 @@ function sizeText(n) {
   return i === 0 ? `${Math.round(n)} B` : `${n.toFixed(1)} ${u[i]}`;
 }
 
+function renderVerFilters(st) {
+  const host = $("#ver-filters");
+  if (!host) return;
+  const counts = { all: 0, keep: 0, pending: 0, manual: 0, drop: 0 };
+  st.groups.forEach((g) => g.rows.forEach((r) => counts[verCat(r, g)]++));
+  counts.all = counts.keep + counts.pending + counts.manual + counts.drop;
+  host.innerHTML = FILTERS.map(([k, label]) =>
+    `<button type="button" data-filter="${k}" class="chip ${st.filter === k ? "chip-on" : ""}">${label} ${counts[k]}</button>`
+  ).join("");
+}
+
 function renderGroupTable(kind, keepView) {
   const st = state[kind];
   const host = $(`#${kind}-table`);
@@ -257,7 +289,16 @@ function renderGroupTable(kind, keepView) {
        <th class="num w-[10%]">最后一章</th><th class="w-[15%]">修改时间</th><th class="w-[32%]">结论</th>`
     : `<th class="w-[48%]">文件 / 分组</th><th class="num w-[12%]">大小</th><th class="w-[22%]">修改时间</th><th class="w-[18%]">处理</th>`;
 
-  const rows = st.groups.map((g, gi) => {
+  const groupEntries = st.groups.map((g, gi) => ({ g, gi }));
+  if (isVer && st.filter !== "all") {
+    groupEntries.forEach(({ g, gi }) => { g._visible = g.rows.some((r) => verCat(r, g) === st.filter); });
+  } else {
+    groupEntries.forEach(({ g }) => { g._visible = true; });
+  }
+  const visible = groupEntries.filter(({ g }) => g._visible);
+  renderVerFilters(st);
+
+  const rows = visible.map(({ g, gi }) => {
     const open = st.expanded.has(gi);
     const best = g.rows.find((r) => r.keep) || g.rows[0] || {};
     const stats = isVer
@@ -288,10 +329,14 @@ function renderGroupTable(kind, keepView) {
       </div></td>
     </tr>`;
 
-    const childRows = open
-      ? g.rows
+    let visibleRows = g.rows.map((r, ri) => ({ r, ri }));
+    if (isVer && st.filter !== "all") {
+      visibleRows = visibleRows.filter(({ r }) => verCat(r, g) === st.filter);
+    }
+    const childRows = open && visibleRows.length
+      ? visibleRows
           .map(
-            (r, ri) => `<tr class="row-child ${r.keep ? "keep" : r.pending ? "wait" : "drop"} cursor-pointer" data-group="${gi}" data-row="${ri}">
+            ({ r, ri }) => `<tr class="row-child ${r.keep ? "keep" : r.pending ? "wait" : "drop"} cursor-pointer" data-group="${gi}" data-row="${ri}">
         <td>
           <div class="flex items-center gap-2">
             <span class="box ${r.keep ? "border-primary bg-primary" : ""}">
@@ -301,6 +346,11 @@ function renderGroupTable(kind, keepView) {
             ${
               g.manual
                 ? `<button type="button" class="btn-reveal" data-reveal="${escapeHtml(r.path)}" title="打开文件所在位置，自己比一比" aria-label="打开文件所在位置">${icon("folder-open", "h-3.5 w-3.5")}</button>`
+                : ""
+            }
+            ${
+              isVer
+                ? `<button type="button" class="btn-reveal" data-preview="${gi}" title="并排预览对照" aria-label="预览对照">${icon("eye", "h-3.5 w-3.5")}</button>`
                 : ""
             }
           </div>
@@ -317,7 +367,8 @@ function renderGroupTable(kind, keepView) {
             : r.pending
             ? `<span class="block text-xs leading-snug line-clamp-2 text-ink" title="${escapeHtml(r.reason || "")}">${escapeHtml(r.reason || "待确认")}</span>`
             : `<span class="block text-xs leading-snug line-clamp-2 text-muted" title="${escapeHtml("移除 · " + (r.reason || "旧版"))}">移除 · ${escapeHtml(r.reason || "旧版")}</span>`
-        }</td>
+        }
+        ${r.sim_label ? `<span class="mt-0.5 block text-[11px] text-muted">${escapeHtml(r.sim_label)} · 覆盖率 ${pct(r.sim_cover)} · 重合度 ${pct(r.sim_jac)}</span>` : ""}</td>
       </tr>`
           )
           .join("")
@@ -357,6 +408,13 @@ function renderGroupTable(kind, keepView) {
 function bindTableEvents(kind) {
   const host = $(`#${kind}-table`);
   host.addEventListener("click", (ev) => {
+    // 预览对照：并排打开这一组的开头/结尾
+    const pv = ev.target.closest("[data-preview]");
+    if (pv) {
+      ev.stopPropagation();
+      openPreview(Number(pv.dataset.preview));
+      return;
+    }
     // 「打开位置」不看文件内容、也不改结论，只是把资源管理器叫出来让用户自己比
     const rev = ev.target.closest("[data-reveal]");
     if (rev) {
@@ -389,6 +447,105 @@ function bindTableEvents(kind) {
   });
 }
 
+/* ------------------------------- 版本对照预览 ------------------------------- */
+function closePreview() {
+  const modal = $("#preview-modal");
+  modal.classList.add("hidden");
+  modal.classList.remove("flex");
+  preview.gi = null;
+}
+
+async function openPreview(gi) {
+  const g = state.ver.groups[gi];
+  if (!g) return;
+  preview.gi = gi;
+  preview.sides = g.rows.map(() => "head");
+  preview.cache = {};
+  $("#preview-title").textContent = g.label;
+  const modal = $("#preview-modal");
+  modal.classList.remove("hidden");
+  modal.classList.add("flex");
+  const body = $("#preview-body");
+  body.style.gridTemplateColumns = `repeat(${Math.min(g.rows.length, 3)}, minmax(0, 1fr))`;
+  body.innerHTML = g.rows.map((r, ri) => previewCardShell(g, r, ri)).join("");
+  g.rows.forEach((r, ri) => loadPreviewRow(g, ri));
+}
+
+function previewCardShell(g, r, ri) {
+  const best = g.rows.find((x) => x.keep) || g.rows[0];
+  const diff = best && best.chars != null ? best.chars - r.chars : 0;
+  const diffTxt = diff > 0 ? `少 ${diff} 字` : diff < 0 ? `多 ${-diff} 字` : "字数持平";
+  const sim = r.sim_label
+    ? `<div class="mt-1 text-[11px] text-muted">${escapeHtml(r.sim_label)} · 覆盖率 ${pct(r.sim_cover)} · 重合度 ${pct(r.sim_jac)}</div>`
+    : "";
+  return `<div class="flex min-h-[300px] flex-col rounded-lg border border-line bg-bg">
+    <div class="border-b border-line px-3 py-2.5">
+      <div class="truncate text-sm font-medium" title="${escapeHtml(r.path)}">${escapeHtml(r.name)}</div>
+      <div class="mt-0.5 text-[11px] text-muted">${r.chars} 字 · ${sizeText(r.size)} · ${diffTxt}</div>
+      ${sim}
+      <div class="mt-2 flex gap-1">
+        <button type="button" class="chip pv-side ${preview.sides[ri] === "head" ? "chip-on" : ""}" data-side="${ri}" data-when="head">从头阅读</button>
+        <button type="button" class="chip pv-side ${preview.sides[ri] === "tail" ? "chip-on" : ""}" data-side="${ri}" data-when="tail">结尾阅读</button>
+      </div>
+    </div>
+    <div id="pv-body-${ri}" class="flex-1 overflow-auto whitespace-pre-wrap px-3 py-2 font-mono text-xs leading-6 text-muted">加载中…</div>
+    <div class="border-t border-line p-2.5">
+      <button type="button" class="btn btn-secondary w-full" data-preview-keep="${ri}">我已检查，保留这个</button>
+    </div>
+  </div>`;
+}
+
+async function loadPreviewRow(g, ri) {
+  const r = g.rows[ri];
+  const side = preview.sides[ri];
+  const key = r.path + "|" + side;
+  if (!preview.cache[key]) {
+    preview.cache[key] = await api("/api/preview", { path: r.path, side });
+  }
+  const data = preview.cache[key];
+  const box = $(`#pv-body-${ri}`);
+  if (!box) return;
+  if (!data || data.error) {
+    box.textContent = (data && data.error) || "读取失败";
+    return;
+  }
+  box.innerHTML = data.lines.length
+    ? data.lines.map((ln) => `<div>${escapeHtml(ln)}</div>`).join("")
+    : "<div class='text-muted'>（没有可显示的正文）</div>";
+}
+
+function previewKeep(ri) {
+  const g = state.ver.groups[preview.gi];
+  if (!g) return;
+  g.rows.forEach((r, i) => { r.keep = i === ri; r.pending = false; });
+  closePreview();
+  renderGroupTable("ver", { gi: preview.gi });
+  toast("已改为保留这一本");
+}
+
+function bindPreviewModal() {
+  $("#preview-close").onclick = closePreview;
+  $("#preview-modal").addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) closePreview();
+  });
+  $("#preview-body").addEventListener("click", (ev) => {
+    const side = ev.target.closest("[data-side]");
+    if (side) {
+      const ri = Number(side.dataset.side);
+      preview.sides[ri] = side.dataset.when;
+      $$("[data-side]").forEach((b) => {
+        const bRi = Number(b.dataset.side);
+        b.classList.toggle("chip-on", bRi === ri && b.dataset.when === preview.sides[ri]);
+      });
+      const g = state.ver.groups[preview.gi];
+      if (g) loadPreviewRow(g, ri);
+      return;
+    }
+    const keep = ev.target.closest("[data-preview-keep]");
+    if (keep) previewKeep(Number(keep.dataset.previewKeep));
+  });
+}
+
 async function startGroupScan(kind, dirOverride) {
   const st = state[kind];
   if (st.busy) return;
@@ -398,6 +555,7 @@ async function startGroupScan(kind, dirOverride) {
     dir = picked && picked.length ? picked[0] : "";
   }
   const ignoreAds = kind === "dup" ? $("#dup-ignore-ads").checked : false;
+  const deep = kind === "ver" ? !!$("#ver-deep")?.checked : false;
 
   if (!dir) {
     st.busy = false;
@@ -407,7 +565,7 @@ async function startGroupScan(kind, dirOverride) {
   st.busy = true;
   $(`#${kind}-status`).textContent = "正在检查文件夹…";
   try {
-    let res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds });
+    let res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds, deep });
     if (res.need_confirm) {
       st.busy = false;
       const secs = Math.max(1, Math.round(res.bytes / (40 * 1024 * 1024)));
@@ -421,7 +579,7 @@ async function startGroupScan(kind, dirOverride) {
         return;
       }
       st.busy = true;
-      res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds, confirm: true });
+      res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds, confirm: true, deep });
     }
     if (res.error) throw new Error(res.error);
 
@@ -585,7 +743,15 @@ async function boot() {
   renderGroupTable("ver");
   bindTableEvents("dup");
   bindTableEvents("ver");
+  bindPreviewModal();
   setTab("clean");
+
+  $("#ver-filters").addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-filter]");
+    if (!b) return;
+    state.ver.filter = b.dataset.filter;
+    renderGroupTable("ver");
+  });
 
   $$(".tab-btn").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
 

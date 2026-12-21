@@ -169,6 +169,9 @@ def ser_rows_ver(groups) -> list:
                 "pending": bool(r.get("pending")),
                 "auto_pending": bool(r.get("pending")),
                 "reason": r.get("reason", ""),
+                "sim_cover": r.get("sim_cover"),
+                "sim_jac": r.get("sim_jac"),
+                "sim_label": r.get("sim_label", ""),
             })
         author = g.get("author") or ""
         label = f"《{g['name']}》" + (f"  作者：{author}" if author else "") + f"  共 {len(rows)} 个版本"
@@ -200,7 +203,7 @@ def ser_rows_dup(groups) -> list:
     return out
 
 
-def run_ver_scan(task: Task, files: list, opt, cache: dict):
+def run_ver_scan(task: Task, files: list, opt, cache: dict, deep: bool = False):
     try:
         plan = core.build_plan(files)
         task.total = plan[2]
@@ -216,7 +219,7 @@ def run_ver_scan(task: Task, files: list, opt, cache: dict):
             return task.cancel.is_set() or STOP.is_set()
 
         groups = core.scan_versions(files, on_progress=prog, should_cancel=cancel,
-                                    opt=opt, cache=cache, plan=plan)
+                                    opt=opt, cache=cache, plan=plan, deep=deep)
         save_cache(cache)
         task.groups = ser_rows_ver(groups)
         task.done = task.total
@@ -480,6 +483,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True})
             if path == "/api/reveal":
                 return self._reveal(body)
+            if path == "/api/preview":
+                return self._preview(body)
             if path == "/api/quit":
                 threading.Thread(target=shutdown, daemon=True).start()
                 return self._json({"ok": True})
@@ -540,7 +545,8 @@ class Handler(BaseHTTPRequestHandler):
             task = new_task("ver")
             task.dir = d
             cache = load_cache()
-            threading.Thread(target=run_ver_scan, args=(task, files, opt, cache), daemon=True).start()
+            deep = bool(body.get("deep"))
+            threading.Thread(target=run_ver_scan, args=(task, files, opt, cache, deep), daemon=True).start()
         else:
             total = sum(os.path.getsize(f) for f in files)
             if not body.get("confirm") and total > 20 * 1024 ** 3:
@@ -572,6 +578,31 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._json({"error": str(e)}, 500)
         return self._json({"ok": True})
+
+    def _preview(self, body):
+        """读一本书的开头/结尾各 15 行做对照预览，超长行截断，不整本塞进内存。"""
+        p = str(body.get("path") or "").strip().strip('"')
+        if not p or not os.path.exists(p):
+            return self._json({"error": "这个文件已经不在了（可能被移走或改名）"}, 404)
+        side = "tail" if body.get("side") == "tail" else "head"
+        try:
+            text, _enc = core.read_text(p)
+        except Exception as e:
+            return self._json({"error": str(e)}, 500)
+        lines = [ln.rstrip() for ln in text.splitlines()]
+        lines = [ln for ln in lines if ln.strip()]
+        limit = 15
+        picked = lines[-limit:] if side == "tail" else lines[:limit]
+        picked = [ln[:200] + ("…" if len(ln) > 200 else "") for ln in picked]
+        return self._json({
+            "name": os.path.basename(p),
+            "size": os.path.getsize(p),
+            "chars": len(text),
+            "side": side,
+            "more_head": len(lines) > limit,
+            "more_tail": len(lines) > limit,
+            "lines": picked,
+        })
 
     def _progress(self):
         qs = parse_qs(urlparse(self.path).query)
