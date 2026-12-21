@@ -756,7 +756,7 @@ def plan_versions(files):
 
 
 def scan_versions(files, on_progress=None, should_cancel=None, opt=None,
-                  cache=None, on_plan=None, plan=None, deep=False):
+                  cache=None, on_plan=None, plan=None, deep=False, auto=False):
     """只分析“确实有两个以上版本”的书，其余文件直接跳过——这是变快的核心。
 
     on_progress(done_bytes, total_bytes, path)：按字节报进度，前端才能算出剩余时间。
@@ -809,7 +809,7 @@ def scan_versions(files, on_progress=None, should_cancel=None, opt=None,
             continue
 
         rows.sort(key=lambda r: -r["chars"])
-        groups.append(_judge_group(rows, rx, deep=deep))
+        groups.append(_judge_group(rows, rx, deep=deep, auto=auto))
 
     groups.sort(key=lambda g: g["rows"][0]["path"])
     return groups
@@ -889,12 +889,13 @@ def sim_label(cover, jac, equal, superset):
     return "无法确认"
 
 
-def _judge_group(rows, rx, deep=False):
+def _judge_group(rows, rx, deep=False, auto=False):
     """决定一组里留哪个、哪些只是“待确认”。
 
     判定顺序：拼音版并排（交给用户）→ 净字数显著差异 → 超集关系 → 内容完全相同 → 低置信不自动删。
     章号、章数、番外、文件名、时间只写进结论当提示，不单独决定删除。
     deep=True 时额外算覆盖率/重合度并打相似度标签，标签只作参考，不放宽删除规则。
+    auto=True 时，低置信组也按净字数留最全，其余直接进可移除（默认 False，保持谨慎）。
     """
     for r in rows:
         r.setdefault("pending", False)
@@ -998,7 +999,7 @@ def _judge_group(rows, rx, deep=False):
                     if h:
                         r["reason"] += f"（{h}）"
         else:
-            # ③ 没有强证据：低置信，一个都不自动删
+            # ③ 没有强证据：低置信，一个都不自动删（auto 模式下按字数放手处理）
             low_conf = True
             best = max(cluster, key=lambda r: (r["chars"], r["mtime"]))
             for r in cluster:
@@ -1011,13 +1012,19 @@ def _judge_group(rows, rx, deep=False):
                     r["reason"] = f"低置信：净字数最多，但与其他版本只差 {pct:.1f}%"
                     if h:
                         r["reason"] += f"（{h}）"
-                    r["reason"] += "，没有自动删除其他版本"
+                    r["reason"] += "，按字数保留" if auto else "，没有自动删除其他版本"
                 else:
                     h = _hint(r, best)
-                    r["reason"] = f"待确认：净字数差 {pct:.1f}%"
-                    if h:
-                        r["reason"] += f"（{h}）"
-                    r["reason"] += "，未自动删除"
+                    if auto:
+                        r["pending"] = False
+                        r["reason"] = f"低置信自动：净字数少 {pct:.1f}%，按字数留最全（建议先备份）"
+                        if h:
+                            r["reason"] += f"（{h}）"
+                    else:
+                        r["reason"] = f"待确认：净字数差 {pct:.1f}%"
+                        if h:
+                            r["reason"] += f"（{h}）"
+                        r["reason"] += "，未自动删除"
 
     missing_author = len({extract_author(x["path"]) for x in rows} - {""}) > 0
     for r in rows:

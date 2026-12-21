@@ -203,7 +203,7 @@ def ser_rows_dup(groups) -> list:
     return out
 
 
-def run_ver_scan(task: Task, files: list, opt, cache: dict, deep: bool = False):
+def run_ver_scan(task: Task, files: list, opt, cache: dict, deep: bool = False, auto: bool = False):
     try:
         plan = core.build_plan(files)
         task.total = plan[2]
@@ -219,7 +219,7 @@ def run_ver_scan(task: Task, files: list, opt, cache: dict, deep: bool = False):
             return task.cancel.is_set() or STOP.is_set()
 
         groups = core.scan_versions(files, on_progress=prog, should_cancel=cancel,
-                                    opt=opt, cache=cache, plan=plan, deep=deep)
+                                    opt=opt, cache=cache, plan=plan, deep=deep, auto=auto)
         save_cache(cache)
         task.groups = ser_rows_ver(groups)
         task.done = task.total
@@ -546,7 +546,8 @@ class Handler(BaseHTTPRequestHandler):
             task.dir = d
             cache = load_cache()
             deep = bool(body.get("deep"))
-            threading.Thread(target=run_ver_scan, args=(task, files, opt, cache, deep), daemon=True).start()
+            auto = bool(body.get("auto_low"))
+            threading.Thread(target=run_ver_scan, args=(task, files, opt, cache, deep, auto), daemon=True).start()
         else:
             total = sum(os.path.getsize(f) for f in files)
             if not body.get("confirm") and total > 20 * 1024 ** 3:

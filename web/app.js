@@ -556,6 +556,7 @@ async function startGroupScan(kind, dirOverride) {
   }
   const ignoreAds = kind === "dup" ? $("#dup-ignore-ads").checked : false;
   const deep = kind === "ver" ? !!$("#ver-deep")?.checked : false;
+  const autoLow = kind === "ver" ? !!$("#ver-auto")?.checked : false;
 
   if (!dir) {
     st.busy = false;
@@ -565,7 +566,7 @@ async function startGroupScan(kind, dirOverride) {
   st.busy = true;
   $(`#${kind}-status`).textContent = "正在检查文件夹…";
   try {
-    let res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds, deep });
+    let res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds, deep, auto_low: autoLow });
     if (res.need_confirm) {
       st.busy = false;
       const secs = Math.max(1, Math.round(res.bytes / (40 * 1024 * 1024)));
@@ -579,7 +580,7 @@ async function startGroupScan(kind, dirOverride) {
         return;
       }
       st.busy = true;
-      res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds, confirm: true, deep });
+      res = await api("/api/scan", { mode: kind, dir, ignore_ads: ignoreAds, confirm: true, deep, auto_low: autoLow });
     }
     if (res.error) throw new Error(res.error);
 
